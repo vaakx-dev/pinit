@@ -1,0 +1,47 @@
+import os from "node:os";
+
+const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const VIRTUAL_INTERFACE = /wsl|vethernet|hyper-v|docker|virtual|loopback|tailscale/i;
+
+function ipv4Octets(address: string): number[] | null {
+  const parts = address.replace(/^::ffff:/, "").split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map(Number);
+  return octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) ? octets : null;
+}
+
+function isTailscaleIp(address: string) {
+  const octets = ipv4Octets(address);
+  return octets !== null && octets[0] === 100 && octets[1]! >= 64 && octets[1]! <= 127;
+}
+
+function isPrivateLanIp(address: string) {
+  const octets = ipv4Octets(address);
+  if (octets !== null) {
+    const [first, second] = octets;
+    return first === 10 || (first === 172 && second! >= 16 && second! <= 31) || (first === 192 && second === 168);
+  }
+  const lower = address.toLowerCase();
+  return lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd");
+}
+
+function tailscaleAddress() {
+  const addresses = Object.values(os.networkInterfaces()).flat();
+  return addresses.find((entry) => entry?.family === "IPv4" && isTailscaleIp(entry.address))?.address ?? null;
+}
+
+function localNetworkAddress() {
+  const interfaces = Object.entries(os.networkInterfaces());
+  for (const [name, entries] of interfaces) {
+    if (VIRTUAL_INTERFACE.test(name) || !entries) continue;
+    const match = entries.find((entry) => entry.family === "IPv4" && !entry.internal && isPrivateLanIp(entry.address));
+    if (match) return match.address;
+  }
+  return null;
+}
+
+function isAllowed(address: string | undefined) {
+  return address !== undefined && (LOOPBACK.has(address) || isTailscaleIp(address) || isPrivateLanIp(address));
+}
+
+export { isAllowed, localNetworkAddress, tailscaleAddress };
