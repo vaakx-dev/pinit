@@ -1,6 +1,8 @@
 import { Archive, FolderInput, FolderOpen, FolderPlus, Pencil, Trash2 } from "lucide";
-import { isUpload, type Pin } from "../shared/types.ts";
+import { isUpload, type ImportUrlResult, type Pin } from "../shared/types.ts";
+import { api } from "./api.ts";
 import { openBackup } from "./backup.ts";
+import { confirmDialog, promptDialog } from "./dom.ts";
 import { openFolderPicker } from "./folder-picker.ts";
 import { addPins, createFolder, deleteFolder, moveFolder, movePins, reloadLibrary, renameFolder } from "./library.ts";
 import type { MenuItem } from "./menu.ts";
@@ -11,20 +13,53 @@ export type DragItem = { kind: "folder"; id: string } | { kind: "pins"; pins: Pi
 
 const DRAG_TYPE = "application/x-pinit";
 
+export async function promptImportUrl(folderId?: string) {
+  const raw = await promptDialog({
+    title: "Import from URL",
+    label: "URL",
+    placeholder: "Pinterest board/pin URL, image URL, or webpage…",
+    confirmText: "Import",
+  });
+  const url = raw?.trim();
+  if (!url) return;
+  toast("Importing…");
+  const result = await api<ImportUrlResult>("/api/import-url", {
+    method: "POST",
+    body: folderId ? { url, folderId } : { url },
+  });
+  await reloadLibrary();
+  const where = result.folderName ? ` into ${result.folderName}` : "";
+  toast(`Imported ${plural(result.imported, "pin")}${where}`);
+  if (!folderId && result.folderId) {
+    location.hash = `#/folder/${result.folderId}`;
+  }
+}
+
 export async function promptNewFolder(parentId: string | null) {
-  const name = prompt(parentId ? "Name of the new folder inside" : "Folder name")?.trim();
+  const raw = await promptDialog({
+    title: parentId ? "New folder inside" : "New folder",
+    label: "Folder name",
+    placeholder: "Folder name",
+    confirmText: "Create",
+  });
+  const name = raw?.trim();
   if (!name) return;
   const folder = await createFolder(name, parentId);
   if (parentId) expand(parentId);
-  await reloadLibrary();
   toast(`Made "${folder.name}"`);
 }
 
 export async function promptRename(id: string) {
-  const name = prompt("Rename folder", findFolder(id)?.name)?.trim();
-  if (!name) return;
+  const current = findFolder(id)?.name ?? "";
+  const raw = await promptDialog({
+    title: "Rename folder",
+    label: "Folder name",
+    defaultValue: current,
+    confirmText: "Rename",
+  });
+  const name = raw?.trim();
+  if (!name || name === current) return;
   await renameFolder(id, name);
-  await reloadLibrary();
 }
 
 async function confirmDelete(id: string) {
@@ -32,11 +67,17 @@ async function confirmDelete(id: string) {
   if (!folder) return;
   const count = folderTreeCount(id);
   const uploads = folderTreePins(id).some(isUpload) ? " Uploaded images that aren't in another folder are deleted." : "";
-  const question = `Delete "${folder.name}" and everything inside it (${plural(count, "pin")})? Pins stay on Pinterest.${uploads}`;
-  if (!confirm(question)) return;
+  const confirmed = await confirmDialog({
+    title: `Delete "${folder.name}"?`,
+    message: `Everything inside it (${plural(count, "pin")}) will be removed from pinit. Pins stay on Pinterest.${uploads}`,
+    confirmText: "Delete",
+    danger: true,
+  });
+  if (!confirmed) return;
   await deleteFolder(id);
-  if (location.hash.startsWith(`#/folder/${id}`)) location.hash = folder.parentId ? `#/folder/${folder.parentId}` : "#/folders";
-  await reloadLibrary();
+  if (location.hash.startsWith(`#/folder/${id}`)) {
+    location.hash = folder.parentId ? `#/folder/${folder.parentId}` : "#/folders";
+  }
 }
 
 function chooseNewParent(id: string) {
@@ -70,7 +111,6 @@ async function drop(item: DragItem, folderId: string | null) {
   } else if (folderId) {
     await addPins(item.pins, folderId);
   }
-  await reloadLibrary();
 }
 
 export function makeDropTarget(node: HTMLElement, folderId: string | null) {

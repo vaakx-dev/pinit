@@ -7,6 +7,21 @@ import { findFolder, folderTreeCount, plural } from "./state.ts";
 
 const POLL_MS = 1000;
 
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    const stop = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 function qualityOption(value: string, title: string, detail: string, checked: boolean) {
   const input = Object.assign(document.createElement("input"), { type: "radio", name: "quality", value, checked });
   return el(
@@ -17,16 +32,17 @@ function qualityOption(value: string, title: string, detail: string, checked: bo
   );
 }
 
-async function watch(progress: HTMLProgressElement, message: HTMLElement) {
-  while (true) {
+async function watch(progress: HTMLProgressElement, message: HTMLElement, signal: AbortSignal) {
+  while (!signal.aborted) {
     const status = await api<BackupStatus>("/api/backup");
+    if (signal.aborted) return;
     progress.max = Math.max(status.total, 1);
     progress.value = status.done;
     if (status.error) return void (message.textContent = status.error);
     if (!status.running && status.file) return void (message.textContent = `Saved to ${status.file}`);
     message.textContent = status.total ? `Downloading ${status.done} of ${status.total}…` : "Starting…";
     if (status.total && status.done === status.total) message.textContent = "Packing with 7-Zip…";
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    await delay(POLL_MS, signal);
   }
 }
 
@@ -34,6 +50,9 @@ export function openBackup(folderId: string) {
   const folder = findFolder(folderId);
   if (!folder) return;
   const dialog = $<HTMLDialogElement>("backup-dialog");
+  const controller = new AbortController();
+  dialog.addEventListener("close", () => controller.abort(), { once: true });
+
   const form = el(
     "form",
     { className: "choices" },
@@ -51,11 +70,13 @@ export function openBackup(folderId: string) {
       const fullQuality = new FormData(form).get("quality") === "full";
       try {
         await api(`/api/folders/${folderId}/backup`, { method: "POST", body: { fullQuality } });
-        await watch(progress, message);
+        await watch(progress, message, controller.signal);
       } catch (error) {
-        message.textContent = error instanceof Error ? error.message : String(error);
+        if (!controller.signal.aborted) {
+          message.textContent = error instanceof Error ? error.message : String(error);
+        }
       }
-      start.disabled = false;
+      if (!controller.signal.aborted) start.disabled = false;
     },
     { className: "button" },
   );

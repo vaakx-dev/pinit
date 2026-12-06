@@ -2,6 +2,8 @@ import os from "node:os";
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const VIRTUAL_INTERFACE = /wsl|vethernet|hyper-v|docker|virtual|loopback|tailscale/i;
+const TAILSCALE_PATHS = ["C:/Program Files/Tailscale/tailscale.exe"];
+const STATUS_TIMEOUT_MS = 1500;
 
 function ipv4Octets(address: string): number[] | null {
   const parts = address.replace(/^::ffff:/, "").split(".");
@@ -40,8 +42,32 @@ function localNetworkAddress() {
   return null;
 }
 
+function tailscaleBinary(): string | null {
+  return Bun.which("tailscale") ?? TAILSCALE_PATHS.find((candidate) => Bun.file(candidate).size > 0) ?? null;
+}
+
+async function tailscaleMagicDns(): Promise<string | null> {
+  const binary = tailscaleBinary();
+  if (!binary) return null;
+  try {
+    const proc = Bun.spawn([binary, "status", "--json"], { stdout: "pipe", stderr: "ignore" });
+    const timer = setTimeout(() => proc.kill(), STATUS_TIMEOUT_MS);
+    try {
+      const [exitCode, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+      if (exitCode !== 0) return null;
+      const parsed = JSON.parse(stdout) as { Self?: { DNSName?: unknown } };
+      const dnsName = typeof parsed.Self?.DNSName === "string" ? parsed.Self.DNSName.trim().replace(/\.$/, "") : "";
+      return dnsName || null;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 function isAllowed(address: string | undefined) {
   return address !== undefined && (LOOPBACK.has(address) || isTailscaleIp(address) || isPrivateLanIp(address));
 }
 
-export { isAllowed, localNetworkAddress, tailscaleAddress };
+export { isAllowed, localNetworkAddress, tailscaleAddress, tailscaleMagicDns };

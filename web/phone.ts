@@ -4,35 +4,56 @@ import { api } from "./api.ts";
 import { $, button, el, icon } from "./dom.ts";
 import { toastError } from "./toast.ts";
 
+function addressRow(label: string, value: string) {
+  return el(
+    "div",
+    { className: "phone-address" },
+    el("span", { className: "phone-address-label", textContent: label }),
+    el("p", { className: "address", textContent: value }),
+  );
+}
+
 async function openPhoneDialog() {
   const dialog = $<HTMLDialogElement>("phone-dialog");
-  const close = button("Close", X, () => dialog.close());
-  const { url, qr } = await api<PhoneConnection>("/api/connect");
-  if (!url || !qr) {
+  const close = button("Close", X, () => dialog.close(), { className: "icon-button", iconOnly: true });
+  const head = (title: string) => el("div", { className: "dialog-head" }, el("h2", { textContent: title }), close);
+  const info = await api<PhoneConnection>("/api/connect");
+  const primaryUrl = info.httpsUrl || info.url;
+
+  if (!primaryUrl || !info.qr) {
     dialog.replaceChildren(
-      el("h2", { textContent: "Tailscale isn't running" }),
+      head("Tailscale isn't running"),
       el("p", {
+        className: "dialog-note",
         textContent:
           "Install Tailscale from tailscale.com on this PC and your phone, sign in to the same account on both, then open this again.",
       }),
-      close,
     );
   } else {
     const code = el("div", { className: "qr" });
-    code.innerHTML = qr;
+    code.innerHTML = info.qr;
+    const rows: HTMLElement[] = [addressRow(info.httpsUrl ? "HTTPS address" : "Address", primaryUrl)];
+    if (info.magicDns && info.magicDns !== primaryUrl) rows.push(addressRow("MagicDNS", info.magicDns));
+    if (info.httpsUrl && info.url && info.url !== info.httpsUrl) rows.push(addressRow("Direct address", info.url));
+    const pwaTip = el("p", {
+      className: "pwa-tip",
+      textContent: "Tip: Open in Safari or Chrome and tap Share → Add to Home Screen to install Pinit as an app.",
+    });
     dialog.replaceChildren(
-      el("h2", { textContent: "Scan with your phone" }),
+      head("Open on your phone"),
       code,
-      el("p", { textContent: "Tailscale needs to be on on your phone. Or type this address:" }),
-      el("p", { className: "address", textContent: url }),
-      close,
+      el("p", { className: "dialog-note", textContent: "Scan with Tailscale enabled on your phone, or enter:" }),
+      ...rows,
+      pwaTip,
     );
   }
   dialog.showModal();
 }
 
-export function setUpPhone() {
+function setUpPhone() {
   const phoneButton = $("phone-button");
   phoneButton.prepend(icon(Smartphone));
   phoneButton.addEventListener("click", () => openPhoneDialog().catch(toastError));
 }
+
+export { openPhoneDialog, setUpPhone };

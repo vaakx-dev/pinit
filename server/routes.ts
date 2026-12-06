@@ -1,13 +1,16 @@
 import type { BunRequest, Server } from "bun";
 import type { Me, PhoneConnection, Pin, Placement } from "../shared/types.ts";
 import { backupStatus, startBackup } from "./backup.ts";
-import { folderIdeas } from "./folder-ideas.ts";
+import { compressResponse } from "./compress.ts";
+import { folderIdeas, libraryIdeas } from "./folder-ideas.ts";
 import { HttpError } from "./http-error.ts";
+import { importFromUrl } from "./import-url.ts";
 import * as library from "./library.ts";
 import { cachedPage } from "./page-cache.ts";
 import * as pinterest from "./pinterest/client.ts";
 import { syncPinterest } from "./sync.ts";
-import { isAllowed, localNetworkAddress, tailscaleAddress } from "./tailscale.ts";
+import { syncStatus } from "./sync-status.ts";
+import { isAllowed, localNetworkAddress, tailscaleAddress, tailscaleMagicDns } from "./tailscale.ts";
 import { serveUpload, uploadImage } from "./uploads.ts";
 
 export const PORT = 4321;
@@ -23,12 +26,31 @@ function api<Path extends string>(handler: Handler<Path>) {
   return async (request: BunRequest<Path>, server: Server<undefined>) => {
     if (!isAllowed(server.requestIP(request)?.address)) return forbidden();
     try {
-      return Response.json((await handler(request)) ?? null);
+      const result = await handler(request);
+      const response = result instanceof Response ? result : Response.json(result ?? null);
+      return compressResponse(request, response);
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 500;
       return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status });
     }
   };
+}
+
+function matchesEtag(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  return header
+    .split(",")
+    .map((tag) => tag.trim())
+    .some((tag) => tag === "*" || tag === etag || tag === `W/${etag}`);
+}
+
+function libraryResponse(request: Request): Response {
+  const etag = `"v${library.getLibraryVersion()}"`;
+  const headers = { ETag: etag, "Cache-Control": "no-cache" };
+  if (matchesEtag(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, { status: 304, headers: { ...headers, Vary: "Accept-Encoding" } });
+  }
+  return Response.json(library.getLibrary(), { headers });
 }
 
 function cached<T>(request: Request, load: (bookmark: string | null) => Promise<T>) {
@@ -52,10 +74,15 @@ export async function me(): Promise<Me> {
 
 async function phoneConnection(): Promise<PhoneConnection> {
   const address = tailscaleAddress() ?? localNetworkAddress();
-  if (!address) return { url: null, qr: null };
+  const magicDns = await tailscaleMagicDns();
+  const httpsUrl = magicDns ? `https://${magicDns}` : undefined;
+  if (!address) {
+    return magicDns ? { url: null, qr: null, magicDns, httpsUrl } : { url: null, qr: null };
+  }
   const url = `http://${address}:${PORT}`;
   const { renderSVG } = await import("uqr");
-  return { url, qr: renderSVG(url) };
+  const qr = renderSVG(url);
+  return magicDns ? { url, qr, magicDns, httpsUrl } : { url, qr };
 }
 
 async function saveToPinterest({ pin, place }: { pin: Pin; place: Placement }) {
@@ -68,6 +95,22 @@ export const routes = {
   "/api/me": { GET: api(() => me()) },
   "/api/connect": { GET: api(() => phoneConnection()) },
   "/api/feed": { GET: api((request) => cached(request, pinterest.homeFeed)) },
+  "/api/explore": {
+    GET: api((request) => {
+      const category = new URL(request.url).searchParams.get("category") ?? undefined;
+      return cached(request, (bookmark) => pinterest.exploreFeed(category, bookmark ?? undefined));
+    }),
+  },
+  "/api/feed/ideas": {
+    GET: api((request) => cached(request, (bookmark) => libraryIdeas(bookmark ?? undefined))),
+  },
+  "/api/import-url": {
+    POST: api(async (request) => {
+      const body: { url?: string; folderId?: string; maxPins?: number } = await request.json();
+      if (!body.url || typeof body.url !== "string") throw new HttpError(400, "URL is required");
+      return importFromUrl({ url: body.url, folderId: body.folderId, maxPins: body.maxPins });
+    }),
+  },
   "/api/search": {
     GET: api((request) =>
       cached(request, (bookmark) => pinterest.search(new URL(request.url).searchParams.get("q") ?? "", bookmark)),
@@ -90,8 +133,11 @@ export const routes = {
   "/api/folders/:id/ideas": {
     GET: api<"/api/folders/:id/ideas">((request) => cached(request, (bookmark) => folderIdeas(request.params.id, bookmark))),
   },
-  "/api/library": { GET: api(() => library.getLibrary()) },
-  "/api/sync": { POST: api(() => void syncPinterest()) },
+  "/api/library": { GET: api((request) => libraryResponse(request)) },
+  "/api/sync": {
+    GET: api(() => Response.json(syncStatus, { headers: { "Cache-Control": "no-store" } })),
+    POST: api(() => void syncPinterest()),
+  },
   "/api/pinterest-saves": { POST: api(async (request) => saveToPinterest(await request.json())) },
   "/api/folders": {
     POST: api(async (request) => {

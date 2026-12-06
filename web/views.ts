@@ -1,16 +1,30 @@
-import { Bookmark, FolderInput, FolderPlus, SquareCheck, Trash2 } from "lucide";
+import {
+  ArrowUpDown,
+  Bookmark,
+  Check,
+  Compass,
+  Folder,
+  FolderInput,
+  FolderPlus,
+  LayoutGrid,
+  Link2,
+  SquareCheck,
+  Trash2,
+  type IconNode,
+} from "lucide";
 import { isUpload, type Board, type Page, type Pin, type Placement } from "../shared/types.ts";
 import { loginPrompt } from "./account.ts";
 import { api, query } from "./api.ts";
 import { boardCards, collectionRow, folderCards, sectionCards } from "./collections.ts";
-import { $, button, el } from "./dom.ts";
-import { folderMenu, promptNewFolder } from "./folder-actions.ts";
+import { $, button, el, icon } from "./dom.ts";
+import { folderMenu, promptImportUrl, promptNewFolder } from "./folder-actions.ts";
 import { setHeader, type Crumb } from "./header.ts";
-import { showPin } from "./pin-page.ts";
-import { showMine, showSearch } from "./search.ts";
 import { addPins, saveToPinterest } from "./library.ts";
+import { onPageLifecycle } from "./navigation.ts";
+import { showPin } from "./pin-page.ts";
 import { pinFeed, pinGrid, type QuickSave } from "./pins.ts";
 import { openMove, openSave, removeFromFolder } from "./save.ts";
+import { showMine, showSearch } from "./search.ts";
 import { setSelectionActions, startSelecting, type SelectionAction } from "./selection.ts";
 import { boardMenu, highlightActive, revealInSidebar, syncButton } from "./sidebar.ts";
 import {
@@ -29,54 +43,251 @@ import {
 import { toastError } from "./toast.ts";
 import { uploadButton } from "./upload.ts";
 
-export const saveAction: SelectionAction = { label: "Save", icon: Bookmark, run: async (pins) => openSave(pins) };
+interface EmptyStateOptions {
+  iconNode?: IconNode;
+  title?: string;
+  text: string;
+  actions?: HTMLElement[];
+}
+
+const saveAction: SelectionAction = { label: "Save", icon: Bookmark, run: async (pins) => openSave(pins) };
 
 const content = () => $("view");
 
-export const selectButton = () => button("Select", SquareCheck, () => startSelecting(), { className: "button secondary" });
+const selectButton = () => button("Select", SquareCheck, () => startSelecting(), { className: "button secondary" });
 
-function empty(text: string, ...actions: HTMLElement[]) {
-  return el("div", { className: "empty" }, el("p", { textContent: text }), ...actions);
+let reorderingParent: string | null | undefined = undefined;
+
+function emptyState({ iconNode, title, text, actions = [] }: EmptyStateOptions) {
+  const parts: HTMLElement[] = [];
+  if (iconNode) parts.push(el("div", { className: "empty-state-icon" }, icon(iconNode)));
+  if (title) parts.push(el("h2", { textContent: title }));
+  parts.push(el("p", { textContent: text }));
+  if (actions.length) parts.push(el("div", { className: "empty-actions" }, ...actions));
+  return el("div", { className: "empty-state" }, ...parts);
 }
 
 function heading(text: string) {
   return el("h2", { className: "group-title", textContent: text });
 }
 
+const EXPLORE_TOPICS = ["Featured", "Design", "Art", "Architecture", "Illustration", "Photography"] as const;
+
+type FeedTab = "home" | "for-you" | "explore" | "rediscover";
+
 function moreIdeas(path: string, hide: Pin[], quickSave: QuickSave) {
-  if (!state.me.loggedIn) return [];
-  const feed = pinFeed((bookmark) => api<Page>(`${path}${query({ bookmark })}`), { hide, quickSave });
+  const feed = pinFeed((bookmark) => api<Page>(`${path}${query({ bookmark })}`), {
+    hide,
+    quickSave,
+    emptyText: "No more ideas right now.",
+  });
   return [el("section", { className: "ideas" }, heading("More ideas"), feed)];
 }
 
-const saveToBoard = (label: string, place: Placement): QuickSave => ({ label, save: (pin) => saveToPinterest(pin, place) });
+const saveToBoard = (contextKey: string, label: string, place: Placement): QuickSave => ({
+  contextKey,
+  label,
+  save: (pin) => saveToPinterest(pin, place),
+});
 
-export function showRemotePins(crumbs: Crumb[], load: (bookmark: string | null) => Promise<Page>) {
+function showRemotePins(crumbs: Crumb[], load: (bookmark: string | null) => Promise<Page>) {
   setSelectionActions([saveAction]);
   setHeader({ crumbs, actions: [selectButton()] });
   content().append(pinFeed(load));
 }
 
-function showFeed() {
-  if (!state.me.loggedIn) {
-    setSelectionActions([]);
-    setHeader({ crumbs: [{ label: "Home" }] });
-    content().append(empty("Log in to Pinterest in Firefox to see your home feed. Search works without logging in.", loginPrompt()));
-    return;
+function shuffled<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let index = copy.length - 1; index > 0; index--) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    [copy[index], copy[swap]] = [copy[swap]!, copy[index]!];
   }
-  showRemotePins([{ label: "Home" }], (bookmark) => api<Page>(`/api/feed${query({ bookmark })}`));
+  return copy;
+}
+
+function hasPinterestPins() {
+  return Object.values(state.library.pins).some((pin) => !isUpload(pin));
+}
+
+const importUrlButton = (folderId?: string) =>
+  button("Import URL", Link2, () => promptImportUrl(folderId).catch(toastError), { className: "button secondary" });
+
+function showFeed() {
+  setSelectionActions([saveAction]);
+  setHeader({ crumbs: [{ label: "Home" }], actions: [selectButton()] });
+
+  const loggedIn = state.me.loggedIn;
+  const availableTabs: { id: FeedTab; label: string }[] = loggedIn
+    ? [
+        { id: "home", label: "Home" },
+        { id: "explore", label: "Explore" },
+      ]
+    : [
+        { id: "for-you", label: "For you" },
+        { id: "explore", label: "Explore" },
+        { id: "rediscover", label: "Rediscover" },
+      ];
+
+  let activeTab: FeedTab = loggedIn ? "home" : hasPinterestPins() ? "for-you" : "explore";
+  let activeTopic: (typeof EXPLORE_TOPICS)[number] = "Featured";
+  let feedController: AbortController | null = null;
+
+  const tabsNav = el("div", { className: "feed-tabs", role: "tablist", ariaLabel: "Feed views" });
+  const topicsNav = el("div", { className: "topic-chips", role: "group", ariaLabel: "Explore topics" });
+  const stage = el("div", {});
+  const root = el("div", {}, tabsNav, topicsNav, stage);
+
+  function disposeFeed() {
+    feedController?.abort();
+    feedController = null;
+  }
+
+  function renderControls() {
+    tabsNav.replaceChildren(
+      ...availableTabs.map(({ id, label }) => {
+        const active = id === activeTab;
+        const btn = el("button", {
+          type: "button",
+          className: active ? "active" : "",
+          textContent: label,
+        });
+        btn.setAttribute("aria-pressed", String(active));
+        btn.addEventListener("click", () => {
+          if (activeTab === id) return;
+          activeTab = id;
+          renderFeed();
+        });
+        return btn;
+      }),
+    );
+
+    topicsNav.hidden = activeTab !== "explore";
+    if (!topicsNav.hidden) {
+      topicsNav.replaceChildren(
+        ...EXPLORE_TOPICS.map((topic) => {
+          const active = topic === activeTopic;
+          const chip = el("button", {
+            type: "button",
+            className: active ? "active" : "",
+            textContent: topic,
+          });
+          chip.setAttribute("aria-pressed", String(active));
+          chip.addEventListener("click", () => {
+            if (activeTopic === topic) return;
+            activeTopic = topic;
+            renderFeed();
+          });
+          return chip;
+        }),
+      );
+    }
+  }
+
+  function renderFeed() {
+    disposeFeed();
+    renderControls();
+    const controller = new AbortController();
+    feedController = controller;
+    const { signal } = controller;
+
+    if (activeTab === "home") {
+      stage.replaceChildren(
+        pinFeed((bookmark) => api<Page>(`/api/feed${query({ bookmark })}`, { signal }), { signal }),
+      );
+      return;
+    }
+
+    if (activeTab === "for-you") {
+      if (!hasPinterestPins()) {
+        stage.replaceChildren(
+          emptyState({
+            iconNode: Compass,
+            title: "Save a few pins to personalize this feed",
+            text: "For you is seeded from Pinterest pins in your folders. Save from Explore or import a Pinterest board URL to start.",
+            actions: [
+              button("Browse Explore", Compass, () => {
+                activeTab = "explore";
+                renderFeed();
+              }, { className: "button" }),
+              importUrlButton(),
+            ],
+          }),
+        );
+        return;
+      }
+      stage.replaceChildren(
+        pinFeed((bookmark) => api<Page>(`/api/feed/ideas${query({ bookmark })}`, { signal }), {
+          signal,
+          emptyText: "No recommendations yet. Save a few more pins to your folders.",
+        }),
+      );
+      return;
+    }
+
+    if (activeTab === "explore") {
+      const category = activeTopic.toLowerCase();
+      stage.replaceChildren(
+        pinFeed((bookmark) => api<Page>(`/api/explore${query({ category, bookmark })}`, { signal }), {
+          signal,
+          emptyText: `No pins found in ${activeTopic}.`,
+        }),
+      );
+      return;
+    }
+
+    const allPins = Object.values(state.library.pins);
+    if (!allPins.length) {
+      stage.replaceChildren(
+        emptyState({
+          iconNode: Folder,
+          title: "Nothing saved yet",
+          text: "Rediscover shuffles your saved pins offline. Save from Explore or import a URL to build your library.",
+          actions: [importUrlButton()],
+        }),
+      );
+      return;
+    }
+    stage.replaceChildren(pinGrid(shuffled(allPins), null, signal));
+  }
+
+  onPageLifecycle(root, { dispose: disposeFeed });
+  content().append(root);
+  renderFeed();
 }
 
 const newFolderButton = (parentId: string | null, label = "New folder") =>
   button(label, FolderPlus, () => promptNewFolder(parentId).catch(toastError), { className: "button secondary" });
 
+function reorderToggle(parentId: string | null) {
+  const active = reorderingParent === parentId;
+  return button(
+    active ? "Done" : "Reorder",
+    active ? Check : ArrowUpDown,
+    () => {
+      reorderingParent = active ? undefined : parentId;
+      route();
+    },
+    { className: active ? "button" : "button secondary" },
+  );
+}
+
 function showFolders() {
   setSelectionActions([]);
-  setHeader({ crumbs: [{ label: "Folders" }], actions: [newFolderButton(null)] });
-  const cards = folderCards(null);
+  const isReordering = reorderingParent === null;
+  const cards = folderCards(null, { reordering: isReordering });
+  const actions = [importUrlButton(), newFolderButton(null)];
+  if (cards.length > 1) actions.push(reorderToggle(null));
+  setHeader({ crumbs: [{ label: "Folders" }], actions });
   if (!cards.length) {
     const fromBoards = el("a", { className: "button secondary", href: "#/boards", textContent: "Add a Pinterest board" });
-    content().append(empty("No folders yet. Make one, or turn a Pinterest board into folders.", newFolderButton(null), fromBoards));
+    content().append(
+      emptyState({
+        iconNode: Folder,
+        title: "No folders yet",
+        text: "Create a folder, import a Pinterest board or image URL, or copy a synced board into folders.",
+        actions: [importUrlButton(), newFolderButton(null), fromBoards],
+      }),
+    );
     return;
   }
   content().append(el("div", { className: "collection-grid" }, ...cards));
@@ -95,40 +306,78 @@ function showFolder(id: string) {
   if (!folder) {
     setSelectionActions([]);
     setHeader({ crumbs: [{ label: "Folders", route: "folders" }, { label: "Not found" }] });
-    content().append(empty("This folder doesn't exist any more."));
+    content().append(
+      emptyState({
+        iconNode: Folder,
+        title: "Folder not found",
+        text: "This folder doesn't exist any more.",
+        actions: [el("a", { className: "button secondary", href: "#/folders", textContent: "Back to folders" })],
+      }),
+    );
     return;
   }
   revealInSidebar(...folderAncestors(folder).map((ancestor) => ancestor.id));
   const pins = folderPins(id);
+  const children = childFolders(id);
+  const isReordering = reorderingParent === id;
   setSelectionActions(folderSelectionActions(id));
+
+  const actions = [importUrlButton(id), uploadButton(id)];
+  if (children.length > 1) actions.push(reorderToggle(id));
+  if (pins.length) actions.push(selectButton());
+
   setHeader({
     crumbs: [
       { label: "Folders", route: "folders" },
       ...folderAncestors(folder).map((ancestor) => ({ label: ancestor.name, route: `folder/${ancestor.id}` })),
       { label: folder.name },
     ],
-    actions: [uploadButton(id), ...(pins.length ? [selectButton()] : [])],
+    actions,
     menu: () => folderMenu(id).slice(1),
   });
-  const hasChildren = childFolders(id).length > 0;
-  content().append(...collectionRow("Folders", folderCards(id)));
+  const hasChildren = children.length > 0;
+  content().append(...collectionRow("Folders", folderCards(id, { reordering: isReordering })));
   if (pins.length) {
     if (hasChildren) content().append(heading("Pins"));
     content().append(pinGrid(pins, id));
   } else if (!hasChildren) {
-    const text = "Nothing here yet. Save pins or upload your own images into this folder, or make a folder inside it.";
-    content().append(empty(text, uploadButton(id), newFolderButton(id, "New folder inside")));
+    content().append(
+      emptyState({
+        iconNode: Folder,
+        title: "Nothing in this folder yet",
+        text: "Save pins here, import from a URL, upload your own images, or create a subfolder inside it.",
+        actions: [importUrlButton(id), uploadButton(id), newFolderButton(id, "New folder inside")],
+      }),
+    );
   }
   if (folderTreePins(id).some((pin) => !isUpload(pin))) {
-    const quickSave = { label: folder.name, save: (pin: Pin) => addPins([pin], id) };
+    const quickSave: QuickSave = { contextKey: `folder:${id}`, label: folder.name, save: (pin: Pin) => addPins([pin], id) };
     content().append(...moreIdeas(`/api/folders/${id}/ideas`, folderTreePins(id), quickSave));
   }
 }
 
 function boardsNotReady() {
-  if (!state.me.loggedIn) return empty("Log in to Pinterest in Firefox to see your boards.", loginPrompt());
-  if (state.library.sync.running) return empty("Getting your boards from Pinterest…");
-  return empty("Your boards haven't been synced yet.", syncButton(true));
+  if (!state.me.loggedIn) {
+    return emptyState({
+      iconNode: LayoutGrid,
+      title: "Connect Pinterest",
+      text: "Log in to Pinterest in Firefox to see and sync your boards.",
+      actions: [loginPrompt()],
+    });
+  }
+  if (state.sync.running) {
+    return emptyState({
+      iconNode: LayoutGrid,
+      title: "Syncing boards",
+      text: "Getting your boards and pins from Pinterest…",
+    });
+  }
+  return emptyState({
+    iconNode: LayoutGrid,
+    title: "No boards synced yet",
+    text: "Sync your Pinterest account to browse boards and sections here.",
+    actions: [syncButton(true)],
+  });
 }
 
 function showBoards() {
@@ -162,7 +411,7 @@ function showBoard(id: string) {
     if (board.sections.length) content().append(heading("Pins"));
     content().append(pinGrid(pins));
   }
-  const quickSave = saveToBoard(board.name, { boardId: id, sectionId: null });
+  const quickSave = saveToBoard(`board:${id}`, board.name, { boardId: id, sectionId: null });
   content().append(...moreIdeas(`/api/boards/${id}/ideas`, boardAllPins(board), quickSave));
 }
 
@@ -174,9 +423,15 @@ function showSection(arg: string) {
   setHeader({ crumbs: [...boardCrumbs(board), { label: section?.title ?? "Section" }], actions: [selectButton()] });
   if (board) revealInSidebar(`board:${board.id}`);
   const pins = sectionPins(sectionId);
-  content().append(pins.length ? pinGrid(pins) : board ? empty("This section is empty.") : boardsNotReady());
+  content().append(
+    pins.length
+      ? pinGrid(pins)
+      : board
+        ? emptyState({ iconNode: LayoutGrid, title: "This section is empty", text: "Save pins into this section from Pinterest or More ideas below." })
+        : boardsNotReady(),
+  );
   if (!board || !section) return;
-  const quickSave = saveToBoard(`${board.name} / ${section.title}`, { boardId, sectionId });
+  const quickSave = saveToBoard(`section:${boardId}/${sectionId}`, `${board.name} / ${section.title}`, { boardId, sectionId });
   content().append(...moreIdeas(`/api/sections/${sectionId}/ideas`, boardAllPins(board), quickSave));
 }
 
@@ -197,12 +452,15 @@ const views: Record<string, (arg: string) => void> = {
   pin: showPin,
 };
 
-export function route() {
+function route() {
   view.token++;
   content().replaceChildren();
   const { type, arg } = currentRoute();
+  if (type !== "folders" && type !== "folder") reorderingParent = undefined;
   (views[type] ?? showFeed)(arg);
   highlightActive();
 }
 
-export const currentView = () => currentRoute().type;
+const currentView = () => currentRoute().type;
+
+export { currentView, route, saveAction, selectButton, showRemotePins };

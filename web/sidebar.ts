@@ -1,10 +1,10 @@
 import { ChevronDown, ChevronRight, Folder, FolderOpen, FolderPlus, LayoutGrid, Layers, RefreshCw } from "lucide";
 import type { Board } from "../shared/types.ts";
 import { $, button, el, icon, routeLink } from "./dom.ts";
-import { trailFor } from "./header.ts";
 import { folderMenu, makeDraggable, makeDropTarget, promptNewFolder } from "./folder-actions.ts";
 import { addBoardToFolders, reloadLibrary, startSync } from "./library.ts";
 import { attachMenu, type MenuItem } from "./menu.ts";
+import { activeSection, sectionForRoute } from "./navigation.ts";
 import {
   boardPinCount,
   childFolders,
@@ -16,7 +16,7 @@ import {
 } from "./state.ts";
 import { toast, toastError } from "./toast.ts";
 
-export function boardMenu(board: Board): MenuItem[] {
+function boardMenu(board: Board): MenuItem[] {
   return [
     { label: "Open", icon: FolderOpen, run: () => (location.hash = `#/board/${board.id}`) },
     {
@@ -64,7 +64,13 @@ function treeRow(route: string, kind: typeof Folder, name: string, count: number
 function folderBranch(parentId: string | null): HTMLElement[] {
   return childFolders(parentId).map((folder) => {
     const hasChildren = childFolders(folder.id).length > 0;
-    const { row, open } = treeRow(`folder/${folder.id}`, Folder, folder.name, folderTreeCount(folder.id), hasChildren ? folder.id : null);
+    const { row, open } = treeRow(
+      `folder/${folder.id}`,
+      Folder,
+      folder.name,
+      folderTreeCount(folder.id),
+      hasChildren ? folder.id : null,
+    );
     makeDraggable(row, () => ({ kind: "folder", id: folder.id }));
     makeDropTarget(row, folder.id);
     attachMenu(row, () => folderMenu(folder.id), () => folder.name);
@@ -89,7 +95,7 @@ function boardBranch(board: Board) {
 }
 
 function syncLabel() {
-  const { running, syncedAt, error } = state.library.sync;
+  const { running, syncedAt, error } = state.sync;
   if (running) return "Syncing…";
   if (error) return `Sync failed: ${error}`;
   if (!syncedAt) return "Not synced yet";
@@ -97,36 +103,27 @@ function syncLabel() {
   return minutes < 1 ? "Synced just now" : `Synced ${minutes} min ago`;
 }
 
-export function syncButton(withLabel = false) {
+function syncButton(withLabel = false) {
   const node = button(withLabel ? syncLabel() : "Sync with Pinterest", RefreshCw, () => startSync().catch(toastError), {
     className: withLabel ? "button secondary" : "icon-button small",
     iconOnly: !withLabel,
   });
   node.title = syncLabel();
-  node.classList.toggle("spinning", state.library.sync.running);
+  node.classList.toggle("spinning", state.sync.running);
   return node;
 }
 
-const TAB_FOR_ROUTE: Record<string, string> = {
-  feed: "feed",
-  search: "search",
-  mine: "search",
-  folders: "folders",
-  folder: "folders",
-  boards: "boards",
-  board: "boards",
-  section: "boards",
-};
-
-function tabFor(route: string): string {
-  const [type = "", pinId = ""] = route.split("/");
-  if (type === "pin") return tabFor(trailFor(pinId)[0]?.route ?? "feed");
-  return TAB_FOR_ROUTE[type] ?? "feed";
+function renderSyncIndicator() {
+  if (!state.me.loggedIn) {
+    $("sync-slot").replaceChildren();
+    return;
+  }
+  $("sync-slot").replaceChildren(syncButton());
 }
 
-export function highlightActive() {
+function highlightActive() {
   const current = location.hash.slice(2) || "feed";
-  const tab = tabFor(current);
+  const tab = current.startsWith("pin/") ? activeSection() : sectionForRoute(current);
   for (const node of document.querySelectorAll<HTMLElement>("[data-route]")) {
     node.classList.toggle("active", node.dataset.route === current);
   }
@@ -135,7 +132,7 @@ export function highlightActive() {
   }
 }
 
-export function renderSidebar() {
+function renderSidebar() {
   const folders = $("folder-tree");
   folders.replaceChildren(...folderBranch(null));
   if (!state.library.folders.length) folders.append(el("li", { className: "empty-note", textContent: "No folders yet" }));
@@ -145,17 +142,19 @@ export function renderSidebar() {
     const text = state.me.loggedIn ? syncLabel() : "Log in to see your boards";
     boards.append(el("li", { className: "empty-note", textContent: text }));
   }
-  $("sync-slot").replaceChildren(syncButton());
+  renderSyncIndicator();
   highlightActive();
 }
 
-export function setUpSidebar() {
+function setUpSidebar() {
   $("new-folder").append(icon(FolderPlus));
   $("new-folder").addEventListener("click", () => promptNewFolder(null).catch(toastError));
   makeDropTarget($("folders-head"), null);
 }
 
-export function revealInSidebar(...keys: string[]) {
+function revealInSidebar(...keys: string[]) {
   expand(...keys);
   renderSidebar();
 }
+
+export { boardMenu, highlightActive, renderSidebar, renderSyncIndicator, revealInSidebar, setUpSidebar, syncButton };

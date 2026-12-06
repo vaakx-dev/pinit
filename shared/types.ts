@@ -54,7 +54,6 @@ export interface Library {
   pins: Record<string, LibraryPin>;
   folderPins: Record<string, string[]>;
   boardPins: Record<string, string[]>;
-  sync: SyncStatus;
 }
 
 export interface SyncStatus {
@@ -79,4 +78,14 @@ export interface Me {
 export interface PhoneConnection {
   url: string | null;
   qr: string | null;
+  magicDns?: string;
+  httpsUrl?: string;
+}
+
+export interface ImportUrlResult {
+  kind: "pin" | "board" | "image";
+  imported: number;
+  folderId?: string;
+  folderName?: string;
+  pin?: Pin;
 }

@@ -1,7 +1,16 @@
 import type { Board, Folder, Library, LibraryPin, Pin, Placement } from "../shared/types.ts";
 import { db, pruneUnusedPins } from "./db.ts";
 import { HttpError } from "./http-error.ts";
-import { syncStatus } from "./sync-status.ts";
+
+let libraryVersion = 1;
+
+export function getLibraryVersion(): number {
+  return libraryVersion;
+}
+
+export function bumpLibraryVersion(): void {
+  libraryVersion += 1;
+}
 
 interface PinRow {
   id: string;
@@ -27,6 +36,7 @@ const upsertPin = db.query(`
 
 export function savePin(pin: Pin) {
   upsertPin.run({ ...pin, savedAt: Date.now() });
+  bumpLibraryVersion();
 }
 
 function toLibraryPin(row: PinRow): LibraryPin {
@@ -87,7 +97,7 @@ export function getLibrary(): Library {
     .query<{ id: string; name: string; parent_id: string | null }, []>("SELECT id, name, parent_id FROM folders")
     .all()
     .map(({ id, name, parent_id }) => ({ id, name, parentId: parent_id }));
-  return { folders, boards: loadBoards(), pins, folderPins, boardPins, sync: syncStatus };
+  return { folders, boards: loadBoards(), pins, folderPins, boardPins };
 }
 
 function requireFolder(id: string) {
@@ -111,12 +121,24 @@ export function createFolder(name: string, parentId: string | null): Folder {
   if (parentId) requireFolder(parentId);
   const folder = { id: crypto.randomUUID(), name, parentId };
   db.query("INSERT INTO folders (id, name, parent_id) VALUES (?, ?, ?)").run(folder.id, name, parentId);
+  bumpLibraryVersion();
   return folder;
+}
+
+export function findOrCreateFolder(name: string, parentId: string | null = null): Folder {
+  const existing = db
+    .query<{ id: string; name: string; parent_id: string | null }, [string, string | null]>(
+      "SELECT id, name, parent_id FROM folders WHERE name = ? AND parent_id IS ?",
+    )
+    .get(name, parentId);
+  if (existing) return { id: existing.id, name: existing.name, parentId: existing.parent_id };
+  return createFolder(name, parentId);
 }
 
 export function renameFolder(id: string, name: string) {
   requireFolder(id);
   db.query("UPDATE folders SET name = ? WHERE id = ?").run(name, id);
+  bumpLibraryVersion();
 }
 
 export function moveFolder(id: string, parentId: string | null) {
@@ -126,12 +148,14 @@ export function moveFolder(id: string, parentId: string | null) {
     if (isInside(parentId, id)) throw new HttpError(400, "A folder can't go inside itself");
   }
   db.query("UPDATE folders SET parent_id = ? WHERE id = ?").run(parentId, id);
+  bumpLibraryVersion();
 }
 
 export const deleteFolder = db.transaction((id: string) => {
   requireFolder(id);
   db.query("DELETE FROM folders WHERE id = ?").run(id);
   pruneUnusedPins();
+  bumpLibraryVersion();
 });
 
 export const addPins = db.transaction((pins: Pin[], folderId: string) => {
@@ -141,12 +165,14 @@ export const addPins = db.transaction((pins: Pin[], folderId: string) => {
     savePin(pin);
     link.run(folderId, pin.id, Date.now());
   }
+  bumpLibraryVersion();
 });
 
 export const removePins = db.transaction((pinIds: string[], folderId: string) => {
   const unlink = db.query("DELETE FROM folder_pins WHERE folder_id = ? AND pin_id = ?");
   for (const pinId of pinIds) unlink.run(folderId, pinId);
   pruneUnusedPins();
+  bumpLibraryVersion();
 });
 
 export const movePins = db.transaction((pinIds: string[], fromFolderId: string, toFolderId: string) => {
@@ -163,6 +189,7 @@ export const recordPlacement = db.transaction((pin: Pin, place: Placement) => {
     place.boardId,
     place.sectionId,
   );
+  bumpLibraryVersion();
 });
 
 export const addBoardToFolders = db.transaction((boardId: string, parentId: string | null): Folder => {
@@ -178,5 +205,6 @@ export const addBoardToFolders = db.transaction((boardId: string, parentId: stri
     const folder = createFolder(section.title, root.id);
     linkPins.run({ folderId: folder.id, boardId, sectionId: section.id, now: Date.now() });
   }
+  bumpLibraryVersion();
   return root;
 });

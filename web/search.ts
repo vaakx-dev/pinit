@@ -3,6 +3,7 @@ import type { Page } from "../shared/types.ts";
 import { api, query } from "./api.ts";
 import { $, button, el, icon } from "./dom.ts";
 import { setHeader } from "./header.ts";
+import { onPageLifecycle } from "./navigation.ts";
 import { pinGrid } from "./pins.ts";
 import { setSelectionActions } from "./selection.ts";
 import { plural, searchLibrary } from "./state.ts";
@@ -110,20 +111,51 @@ function mineResults(text: string) {
 }
 
 export function showMine(text: string) {
+  const sidebarInput = $<HTMLInputElement>("search-input");
+  let currentText = text;
+  sidebarInput.value = text;
+
   const header = (current: string) =>
     setHeader({ crumbs: [{ label: "Search", route: "search" }, { label: current || "Your pins" }], actions: [selectButton()] });
+
   const results = el("div", {}, mineResults(text));
   let tabs = modeTabs("mine", text);
-  const box = searchBox("mine", text, (typed) => {
+
+  const update = (typed: string) => {
+    currentText = typed;
     history.replaceState(history.state, "", searchRoute("mine", typed));
     header(typed);
     const fresh = modeTabs("mine", typed);
     tabs.replaceWith(fresh);
     tabs = fresh;
     results.replaceChildren(mineResults(typed));
+  };
+
+  const box = searchBox("mine", text, (typed) => {
+    sidebarInput.value = typed;
+    update(typed);
   });
+  box.form.classList.add("phone-only");
+
+  const onSidebarInput = () => {
+    const typed = sidebarInput.value.trim();
+    box.input.value = typed;
+    update(typed);
+  };
+  sidebarInput.addEventListener("input", onSidebarInput);
+
+  const root = el("div", {}, box.form, tabs, results);
+  onPageLifecycle(root, {
+    pause: () => sidebarInput.removeEventListener("input", onSidebarInput),
+    resume: () => {
+      sidebarInput.value = currentText;
+      sidebarInput.addEventListener("input", onSidebarInput);
+    },
+    dispose: () => sidebarInput.removeEventListener("input", onSidebarInput),
+  });
+
   setSelectionActions([saveAction]);
   header(text);
   if (text) remember(text);
-  $("view").append(box.form, tabs, results);
+  $("view").append(root);
 }

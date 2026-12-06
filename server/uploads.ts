@@ -8,11 +8,61 @@ import { UPLOADS_DIR, UPLOADS_URL, uploadFile } from "./paths.ts";
 const PLACEHOLDER_COLOR = "#2a2a2e";
 const SAFE_FILE_NAME = /^[\w-]+\.\w+$/;
 
+const MIME_EXTENSIONS: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/avif": ".avif",
+  "image/svg+xml": ".svg",
+};
+
 const extension = (file: File) => path.extname(file.name).toLowerCase().replace(/[^.\w]/g, "") || ".jpg";
+
+function extensionFor(contentType: string, sourceUrl: string): string {
+  const mime = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+  const mapped = MIME_EXTENSIONS[mime];
+  if (mapped) return mapped;
+  try {
+    const ext = path.extname(new URL(sourceUrl).pathname).toLowerCase().replace(/[^.\w]/g, "");
+    if (ext) return ext;
+  } catch {}
+  return ".jpg";
+}
 
 async function store(file: File, name: string) {
   await Bun.write(path.join(UPLOADS_DIR, name), file);
   return UPLOADS_URL + name;
+}
+
+export async function storeImportedImage(options: {
+  bytes: Uint8Array;
+  contentType: string;
+  title: string;
+  link: string | null;
+  sourceUrl: string;
+  folderId: string;
+}): Promise<Pin> {
+  const id = crypto.randomUUID();
+  const filename = `${id}${extensionFor(options.contentType, options.sourceUrl)}`;
+  await mkdir(UPLOADS_DIR, { recursive: true });
+  await Bun.write(path.join(UPLOADS_DIR, filename), options.bytes);
+  const url = UPLOADS_URL + filename;
+  const pin: Pin = {
+    id: UPLOAD_ID_PREFIX + id,
+    title: options.title,
+    image: url,
+    smallImage: url,
+    largeImage: url,
+    originalImage: url,
+    width: 1,
+    height: 1,
+    link: options.link,
+    color: PLACEHOLDER_COLOR,
+  };
+  addPins([pin], options.folderId);
+  return pin;
 }
 
 export async function uploadImage(form: FormData, folderId: string): Promise<Pin> {

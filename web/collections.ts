@@ -1,7 +1,8 @@
-import { Folder, LayoutGrid, Layers, type IconNode } from "lucide";
-import type { Board, Pin } from "../shared/types.ts";
-import { el, icon, routeLink } from "./dom.ts";
+import { ArrowDown, ArrowUp, Folder, LayoutGrid, Layers, type IconNode } from "lucide";
+import type { Board, Folder as FolderModel, Pin } from "../shared/types.ts";
+import { button, el, icon, routeLink } from "./dom.ts";
 import { folderMenu, makeDraggable, makeDropTarget } from "./folder-actions.ts";
+import { orderedFolders, reorderFolder } from "./library.ts";
 import { attachMenu, type MenuItem } from "./menu.ts";
 import { boardMenu } from "./sidebar.ts";
 import {
@@ -21,6 +22,10 @@ interface CollectionCard {
   pins: Pin[];
   kind: IconNode;
   menu?: () => MenuItem[];
+}
+
+interface FolderCardOptions {
+  reordering?: boolean;
 }
 
 function mosaic(pins: Pin[], kind: IconNode) {
@@ -45,8 +50,37 @@ function collectionCard({ route, name, count, pins, kind, menu }: CollectionCard
   return card;
 }
 
-export function folderCards(parentId: string | null) {
-  return childFolders(parentId).map((folder) => {
+function reorderControls(parentId: string | null, siblings: FolderModel[], folder: FolderModel, index: number) {
+  const up = button(
+    `Move ${folder.name} earlier`,
+    ArrowUp,
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      reorderFolder(parentId, siblings, folder.id, "up");
+    },
+    { className: "icon-button small", iconOnly: true },
+  );
+  up.disabled = index === 0;
+
+  const down = button(
+    `Move ${folder.name} later`,
+    ArrowDown,
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      reorderFolder(parentId, siblings, folder.id, "down");
+    },
+    { className: "icon-button small", iconOnly: true },
+  );
+  down.disabled = index === siblings.length - 1;
+
+  return el("div", { className: "reorder-controls" }, up, down);
+}
+
+function folderCards(parentId: string | null, { reordering = false }: FolderCardOptions = {}) {
+  const siblings = orderedFolders(parentId, childFolders(parentId));
+  return siblings.map((folder, index) => {
     const card = collectionCard({
       route: `folder/${folder.id}`,
       name: folder.name,
@@ -55,13 +89,16 @@ export function folderCards(parentId: string | null) {
       kind: Folder,
       menu: () => folderMenu(folder.id),
     });
+    if (reordering && siblings.length > 1) {
+      card.append(reorderControls(parentId, siblings, folder, index));
+    }
     makeDraggable(card, () => ({ kind: "folder", id: folder.id }));
     makeDropTarget(card, folder.id);
     return card;
   });
 }
 
-export const boardCards = (boards: Board[]) =>
+const boardCards = (boards: Board[]) =>
   boards.map((board) =>
     collectionCard({
       route: `board/${board.id}`,
@@ -73,7 +110,7 @@ export const boardCards = (boards: Board[]) =>
     }),
   );
 
-export const sectionCards = (board: Board) =>
+const sectionCards = (board: Board) =>
   board.sections.map((section) =>
     collectionCard({
       route: `section/${board.id}/${section.id}`,
@@ -84,7 +121,9 @@ export const sectionCards = (board: Board) =>
     }),
   );
 
-export function collectionRow(title: string, cards: HTMLElement[]) {
+function collectionRow(title: string, cards: HTMLElement[]) {
   if (!cards.length) return [];
   return [el("section", { className: "collections" }, el("h2", { textContent: title }), el("div", { className: "collection-grid" }, ...cards))];
 }
+
+export { boardCards, collectionRow, folderCards, sectionCards };

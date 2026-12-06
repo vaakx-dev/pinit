@@ -1,7 +1,8 @@
 import type { Board, Page, Pin, Placement } from "../shared/types.ts";
 import { db, pruneUnusedPins } from "./db.ts";
-import { savePin } from "./library.ts";
+import { bumpLibraryVersion, savePin } from "./library.ts";
 import * as pinterest from "./pinterest/client.ts";
+import { mapLimited } from "./pinterest/concurrency.ts";
 import { syncStatus } from "./sync-status.ts";
 
 interface PlacedPin {
@@ -9,25 +10,48 @@ interface PlacedPin {
   place: Placement;
 }
 
+interface FetchTask {
+  place: Placement;
+  load: (bookmark: string | null) => Promise<Page>;
+}
+
+const SYNC_CONCURRENCY = 4;
+
 async function everyPin(load: (bookmark: string | null) => Promise<Page>) {
   const pins: Pin[] = [];
   let bookmark: string | null = null;
   do {
     const page = await load(bookmark);
     pins.push(...page.pins);
-    bookmark = page.bookmark;
+    bookmark = page.bookmark && page.bookmark !== bookmark ? page.bookmark : null;
   } while (bookmark);
   return pins;
 }
 
-async function boardContents(board: Board): Promise<PlacedPin[]> {
-  const loose = await everyPin((bookmark) => pinterest.boardPins(board.id, bookmark));
-  const placed: PlacedPin[] = loose.map((pin) => ({ pin, place: { boardId: board.id, sectionId: null } }));
-  for (const section of board.sections) {
-    const pins = await everyPin((bookmark) => pinterest.sectionPins(section.id, bookmark));
-    placed.push(...pins.map((pin) => ({ pin, place: { boardId: board.id, sectionId: section.id } })));
+function buildFetchTasks(boards: Board[]): FetchTask[] {
+  const tasks: FetchTask[] = [];
+  for (const board of boards) {
+    tasks.push({
+      place: { boardId: board.id, sectionId: null },
+      load: (bookmark) => pinterest.boardPins(board.id, bookmark),
+    });
+    for (const section of board.sections) {
+      tasks.push({
+        place: { boardId: board.id, sectionId: section.id },
+        load: (bookmark) => pinterest.sectionPins(section.id, bookmark),
+      });
+    }
   }
-  return placed;
+  return tasks;
+}
+
+async function collectPlacedPins(boards: Board[]): Promise<PlacedPin[]> {
+  const tasks = buildFetchTasks(boards);
+  const batches = await mapLimited(tasks, SYNC_CONCURRENCY, async ({ place, load }) => {
+    const pins = await everyPin(load);
+    return pins.map((pin) => ({ pin, place }));
+  });
+  return batches.flat();
 }
 
 const store = db.transaction((boards: Board[], placed: PlacedPin[]) => {
@@ -41,7 +65,9 @@ const store = db.transaction((boards: Board[], placed: PlacedPin[]) => {
   );
   for (const [index, board] of boards.entries()) {
     addBoard.run(board.id, board.name, index);
-    for (const [position, section] of board.sections.entries()) addSection.run(section.id, board.id, section.title, position);
+    for (const [position, section] of board.sections.entries()) {
+      addSection.run(section.id, board.id, section.title, position);
+    }
   }
   for (const [position, { pin, place }] of placed.entries()) {
     savePin(pin);
@@ -53,12 +79,12 @@ const store = db.transaction((boards: Board[], placed: PlacedPin[]) => {
 async function runSync() {
   const username = await pinterest.username();
   const boards = await pinterest.boards(username);
-  const placed: PlacedPin[] = [];
-  for (const board of boards) placed.push(...(await boardContents(board)));
+  const placed = await collectPlacedPins(boards);
   store(boards, placed);
+  bumpLibraryVersion();
 }
 
-export async function syncPinterest() {
+async function syncPinterest() {
   if (syncStatus.running) return;
   syncStatus.running = true;
   syncStatus.error = null;
@@ -71,3 +97,5 @@ export async function syncPinterest() {
     syncStatus.running = false;
   }
 }
+
+export { syncPinterest };

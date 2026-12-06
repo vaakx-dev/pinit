@@ -2,7 +2,7 @@ import type { IconNode } from "lucide";
 import { $, el, icon } from "./dom.ts";
 import { toastError } from "./toast.ts";
 
-export interface MenuItem {
+interface MenuItem {
   label: string;
   icon: IconNode;
   run: () => unknown;
@@ -12,8 +12,9 @@ export interface MenuItem {
 const LONG_PRESS_MS = 500;
 const MOVE_TOLERANCE_PX = 10;
 const EDGE_GAP_PX = 8;
-
 const RELEASE_CLICK_MS = 400;
+const DISMISS_DISTANCE_PX = 80;
+const DISMISS_VELOCITY = 0.55;
 
 const sheetLayout = matchMedia("(max-width: 760px), (pointer: coarse)");
 let ignoreClicksUntil = 0;
@@ -36,7 +37,7 @@ function menuItem(item: MenuItem, dialog: HTMLDialogElement) {
   return node;
 }
 
-export function openMenu(items: MenuItem[], x: number, y: number, title = "") {
+function openMenu(items: MenuItem[], x: number, y: number, title = "") {
   const dialog = $<HTMLDialogElement>("menu");
   const header = title ? [el("p", { className: "menu-title", textContent: title })] : [];
   dialog.replaceChildren(...header, ...items.map((item) => menuItem(item, dialog)));
@@ -53,7 +54,74 @@ export function openMenu(items: MenuItem[], x: number, y: number, title = "") {
 
 const isReleaseClick = () => Date.now() < ignoreClicksUntil;
 
-export function attachMenu(node: HTMLElement, items: () => MenuItem[], title: () => string = () => "") {
+function isAtScrollTop(target: EventTarget | null, boundary: HTMLElement) {
+  let node = target instanceof HTMLElement ? target : null;
+  while (node && node !== boundary) {
+    if (node.scrollTop > 0) return false;
+    node = node.parentElement;
+  }
+  return boundary.scrollTop <= 0;
+}
+
+function attachSwipeDismiss(dialog: HTMLDialogElement) {
+  let startY = 0;
+  let startTime = 0;
+  let deltaY = 0;
+  let dragging = false;
+
+  const resetTransform = () => {
+    dialog.style.transition = "";
+    dialog.style.transform = "";
+  };
+
+  dialog.addEventListener("pointerdown", (event) => {
+    if (!sheetLayout.matches || event.pointerType === "mouse") return;
+    if (event.target === dialog || !isAtScrollTop(event.target, dialog)) return;
+    startY = event.clientY;
+    startTime = Date.now();
+    deltaY = 0;
+    dragging = true;
+    dialog.style.transition = "none";
+  });
+
+  dialog.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    const dy = event.clientY - startY;
+    if (dy <= 0) {
+      deltaY = 0;
+      dialog.style.transform = "";
+      return;
+    }
+    deltaY = dy;
+    dialog.style.transform = `translateY(${dy}px)`;
+  });
+
+  const finishDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    const elapsed = Math.max(1, Date.now() - startTime);
+    const velocity = deltaY / elapsed;
+    if (deltaY > DISMISS_DISTANCE_PX || (deltaY > 28 && velocity > DISMISS_VELOCITY)) {
+      dialog.style.transition = "transform 0.16s ease-out";
+      dialog.style.transform = "translateY(100%)";
+      setTimeout(() => {
+        dialog.close();
+        resetTransform();
+      }, 150);
+    } else {
+      dialog.style.transition = "transform 0.18s ease-out";
+      dialog.style.transform = "";
+      setTimeout(resetTransform, 180);
+    }
+    deltaY = 0;
+  };
+
+  dialog.addEventListener("pointerup", finishDrag);
+  dialog.addEventListener("pointercancel", finishDrag);
+  dialog.addEventListener("close", resetTransform);
+}
+
+function attachMenu(node: HTMLElement, items: () => MenuItem[], title: () => string = () => "") {
   let pressTimer: ReturnType<typeof setTimeout> | undefined;
   let start = { x: 0, y: 0 };
   let longPressed = false;
@@ -99,7 +167,7 @@ export function attachMenu(node: HTMLElement, items: () => MenuItem[], title: ()
   );
 }
 
-export function setUpMenu() {
+function setUpMenu() {
   const dialog = $<HTMLDialogElement>("menu");
   const closeOnBackdrop = (event: MouseEvent) => {
     if (event.target !== dialog || isReleaseClick()) return;
@@ -108,4 +176,8 @@ export function setUpMenu() {
   };
   dialog.addEventListener("click", closeOnBackdrop);
   dialog.addEventListener("contextmenu", closeOnBackdrop);
+  attachSwipeDismiss(dialog);
 }
+
+export { attachMenu, attachSwipeDismiss, openMenu, setUpMenu };
+export type { MenuItem };
