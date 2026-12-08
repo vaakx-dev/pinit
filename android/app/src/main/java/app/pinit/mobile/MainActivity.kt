@@ -134,8 +134,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shareSheet: ShareSheet
 
     private lateinit var rootFrame: FrameLayout
-    private lateinit var connectView: View
-    private lateinit var connectContent: LinearLayout
     private lateinit var mainView: View
     private lateinit var bottomBar: View
     private lateinit var offlineBanner: LinearLayout
@@ -144,6 +142,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateBannerText: TextView
     private lateinit var updateBannerInstallBtn: TextView
     private lateinit var libraryHeader: LinearLayout
+    private lateinit var librarySyncBtn: ImageView
     private lateinit var exploreHeader: LinearLayout
     private lateinit var searchChrome: LinearLayout
     private lateinit var settingsHeader: LinearLayout
@@ -152,10 +151,6 @@ class MainActivity : AppCompatActivity() {
     private var imeBottomInsetPx = 0
     private var sideLeftInsetPx = 0
     private var sideRightInsetPx = 0
-
-    private lateinit var connectInput: EditText
-    private lateinit var connectStatus: TextView
-    private lateinit var connectButton: TextView
 
     private lateinit var tabContent: FrameLayout
     private lateinit var libraryPane: View
@@ -168,7 +163,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var chipContainer: LinearLayout
     private lateinit var libraryGrid: RecyclerView
     private lateinit var libraryRefresh: SwipeRefreshLayout
-    private lateinit var libraryEmpty: TextView
+    private lateinit var libraryEmpty: LinearLayout
     private lateinit var libraryAdapter: PinGridAdapter
 
     private lateinit var exploreCountMeta: TextView
@@ -198,6 +193,8 @@ class MainActivity : AppCompatActivity() {
     private var searchDebounceJob: Job? = null
 
     private lateinit var settingsServerMeta: TextView
+    private lateinit var settingsLocalHint: TextView
+    private lateinit var settingsRemoteFields: LinearLayout
     private lateinit var settingsServerInput: EditText
     private lateinit var settingsFallbackInput: EditText
     private lateinit var settingsStatusText: TextView
@@ -208,6 +205,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var updateProgressFill: View
     private lateinit var updateCheckBtn: TextView
     private lateinit var updateInstallBtn: TextView
+    private lateinit var githubTokenBox: LinearLayout
+    private lateinit var githubTokenInput: EditText
     private var latestUpdateStatus: UpdateStatus? = null
     private var updateCheckRunning = false
     private var updateDownloadRunning = false
@@ -269,11 +268,7 @@ class MainActivity : AppCompatActivity() {
             pendingShareIntent = intent
         }
 
-        if (settings.serverUrl.isBlank()) {
-            showConnectScreen()
-        } else {
-            showMainScreen()
-        }
+        showMainScreen()
     }
 
     override fun onStart() {
@@ -281,12 +276,18 @@ class MainActivity : AppCompatActivity() {
         connectivity.start { online ->
             val wasOffline = !networkOnline
             networkOnline = online
-            if (!online) {
+            if (!online && !client.isStandalone) {
                 serverReachable = false
             }
             updateConnectivityUi()
-            if (online && settings.serverUrl.isNotBlank()) {
-                checkServerHealthAndRefresh(refreshIfBack = wasOffline || !serverReachable)
+            if (online) {
+                if (client.isStandalone) {
+                    if (wasOffline && currentTab == Tab.EXPLORE && exploreAdapter.currentPins().isEmpty()) {
+                        loadExplore(reset = true)
+                    }
+                } else {
+                    checkServerHealthAndRefresh(refreshIfBack = wasOffline || !serverReachable)
+                }
             }
         }
     }
@@ -308,17 +309,14 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == Intent.ACTION_SEND) {
-            if (settings.serverUrl.isBlank()) {
-                pendingShareIntent = intent
-            } else {
-                shareSheet.handleIntent(intent)
-            }
+            shareSheet.handleIntent(intent)
         }
     }
 
     override fun onDestroy() {
         searchDebounceJob?.cancel()
         client.cancelSearch()
+        client.close()
         images.close()
         scope.cancel()
         super.onDestroy()
@@ -328,9 +326,7 @@ class MainActivity : AppCompatActivity() {
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(Palette.PAGE)
         }
-        connectView = buildConnectView()
         mainView = buildMainView()
-        rootFrame.addView(connectView)
         rootFrame.addView(mainView)
         setContentView(rootFrame)
     }
@@ -352,14 +348,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyEdgeInsets() {
-        val connectBottom = maxOf(navBottomInsetPx, imeBottomInsetPx)
-        connectContent.setPadding(
-            dp(16) + sideLeftInsetPx,
-            dp(20) + topInsetPx,
-            dp(16) + sideRightInsetPx,
-            dp(20) + connectBottom,
-        )
-
         val offlineVisible = offlineBanner.visibility == View.VISIBLE
         val updateVisible = updateBanner.visibility == View.VISIBLE
         offlineBanner.setPadding(0, if (offlineVisible) topInsetPx else 0, 0, 0)
@@ -373,103 +361,6 @@ class MainActivity : AppCompatActivity() {
         val imeOpen = imeBottomInsetPx > navBottomInsetPx
         mainView.setPadding(sideLeftInsetPx, 0, sideRightInsetPx, if (imeOpen) imeBottomInsetPx else 0)
         bottomBar.setPadding(0, 0, 0, if (imeOpen) 0 else navBottomInsetPx)
-    }
-
-    private fun buildConnectView(): View {
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            setBackgroundColor(Palette.CANVAS)
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(20), dp(16), dp(20))
-        }
-        connectContent = box
-
-        val logoRadius = dpF(Radii.INNER.toFloat())
-        val logo = ImageView(this).apply {
-            setImageResource(R.drawable.ic_pinit_logo)
-            clipToOutline = true
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, logoRadius)
-                }
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(14)
-            }
-        }
-        val title = TextView(this).apply {
-            text = "Connect to Pinit"
-            includeFontPadding = false
-            setTextColor(Palette.TEXT)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            letterSpacing = -0.02f
-            gravity = Gravity.CENTER
-        }
-        val subtitle = TextView(this).apply {
-            text = "Enter your Pinit server URL over Tailscale or LAN."
-            includeFontPadding = false
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(6), dp(12), dp(16))
-        }
-
-        val (serverHeader, _) = sectionHeader("Server", "HTTP or HTTPS")
-        val panel = panelContainer(paddingDp = 12)
-
-        connectInput = EditText(this).apply {
-            hint = getString(R.string.server_hint)
-            styleField(this)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            imeOptions = EditorInfo.IME_ACTION_GO
-            setSingleLine(true)
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO) {
-                    attemptConnect(text.toString(), fromSettings = false)
-                    true
-                } else {
-                    false
-                }
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        connectButton = primaryButton("Connect") {
-            attemptConnect(connectInput.text.toString(), fromSettings = false)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(12)
-            }
-        }
-
-        connectStatus = TextView(this).apply {
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            visibility = View.GONE
-            setPadding(dp(2), dp(10), dp(2), 0)
-        }
-
-        panel.addView(connectInput)
-        panel.addView(connectButton)
-        panel.addView(connectStatus)
-
-        box.addView(logo)
-        box.addView(title)
-        box.addView(subtitle)
-        box.addView(serverHeader)
-        box.addView(panel)
-        scroll.addView(box)
-        return scroll
     }
 
     private fun buildMainView(): View {
@@ -667,13 +558,13 @@ class MainActivity : AppCompatActivity() {
         val (header, countMeta) = buildTopHeader("Library", "0 pins")
         libraryHeader = header
         libraryCountMeta = countMeta
-        val syncBtn = headerIconButton(R.drawable.ic_refresh, "Sync Pinterest", Palette.MUTED) {
+        librarySyncBtn = headerIconButton(R.drawable.ic_refresh, "Sync Pinterest", Palette.MUTED) {
             triggerPinterestSync()
         }
         val addBtn = headerIconButton(R.drawable.ic_plus, "Add to library", Palette.TEXT) {
             openLibraryAddSheet()
         }
-        header.addView(syncBtn)
+        header.addView(librarySyncBtn)
         header.addView(addBtn)
         col.addView(header)
         col.addView(hairlineDivider())
@@ -701,14 +592,7 @@ class MainActivity : AppCompatActivity() {
         }
         libraryGrid = createMasonryGrid(libraryAdapter)
 
-        libraryEmpty = TextView(this).apply {
-            text = "No pins yet. Pull down to sync."
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(dp(24), dp(48), dp(24), dp(24))
-        }
+        libraryEmpty = buildLibraryEmptyState()
 
         val holder = FrameLayout(this).apply {
             addView(libraryGrid)
@@ -1007,11 +891,46 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(2), dp(16), dp(20))
         }
 
-        val (serverHeader, serverMeta) = sectionHeader("Server")
+        val (serverHeader, serverMeta) = sectionHeader("Storage & Sync")
         settingsServerMeta = serverMeta
         col.addView(serverHeader)
 
         val serverPanel = panelContainer(paddingDp = 12)
+        val initialModeIndex = if (settings.useRemoteServer) 1 else 0
+        val (storageModeSegment, _) = segmentedControl(
+            listOf("On this phone", "Remote server"),
+            initialModeIndex,
+        ) { index ->
+            val remote = index == 1
+            if (settings.useRemoteServer != remote) {
+                settings.useRemoteServer = remote
+                applyStorageModeUi()
+                if (!remote) {
+                    currentFilter = LibraryFilter.All
+                    refreshLibrary(force = true)
+                } else if (settings.serverUrl.isNotBlank()) {
+                    checkServerHealthAndRefresh(refreshIfBack = true)
+                }
+            }
+        }
+        serverPanel.addView(
+            storageModeSegment,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+
+        settingsLocalHint = TextView(this).apply {
+            text = "On-device library · No server required"
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(2), dp(10), dp(2), dp(2))
+        }
+        serverPanel.addView(settingsLocalHint)
+
+        settingsRemoteFields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
         val primaryLabel = TextView(this).apply {
             text = "Primary URL"
             includeFontPadding = false
@@ -1046,7 +965,7 @@ class MainActivity : AppCompatActivity() {
             val fallback = normalizeServerUrl(settingsFallbackInput.text.toString())
             settings.secondaryServerUrl = fallback
             client.secondaryBaseUrl = fallback.ifBlank { null }
-            attemptConnect(settingsServerInput.text.toString(), fromSettings = true)
+            attemptConnect(settingsServerInput.text.toString())
         }
         val syncPinterestBtn = secondaryButton("Sync Pinterest") {
             triggerPinterestSync()
@@ -1062,12 +981,13 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             setPadding(dp(2), dp(10), dp(2), 0)
         }
-        serverPanel.addView(primaryLabel)
-        serverPanel.addView(settingsServerInput)
-        serverPanel.addView(fallbackLabel)
-        serverPanel.addView(settingsFallbackInput)
-        serverPanel.addView(serverActions)
-        serverPanel.addView(settingsStatusText)
+        settingsRemoteFields.addView(primaryLabel)
+        settingsRemoteFields.addView(settingsServerInput)
+        settingsRemoteFields.addView(fallbackLabel)
+        settingsRemoteFields.addView(settingsFallbackInput)
+        settingsRemoteFields.addView(serverActions)
+        settingsRemoteFields.addView(settingsStatusText)
+        serverPanel.addView(settingsRemoteFields)
         col.addView(serverPanel)
 
         val (prefsHeader, _) = sectionHeader("Preferences", "Local")
@@ -1298,26 +1218,82 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showConnectScreen() {
-        connectView.visibility = View.VISIBLE
-        mainView.visibility = View.GONE
-        connectInput.setText(settings.serverUrl)
+    private fun buildLibraryEmptyState(): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(24), dp(48), dp(24), dp(32))
+        }
+        val title = TextView(this).apply {
+            text = "No saved pins yet"
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+        }
+        val subtitle = TextView(this).apply {
+            text = "Save pins from Explore or Search, or add your own."
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(6), dp(8), dp(18))
+        }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val exploreBtn = primaryButton("Explore pins") {
+            selectTab(Tab.EXPLORE)
+        }
+        val addBtn = secondaryButton("Add pin / folder") {
+            openLibraryAddSheet()
+        }
+        actions.addView(exploreBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
+        })
+        actions.addView(addBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        box.addView(title)
+        box.addView(subtitle)
+        box.addView(actions)
+        return box
+    }
+
+    private fun applyStorageModeUi() {
+        val remote = settings.useRemoteServer
+        settingsLocalHint.visibility = if (remote) View.GONE else View.VISIBLE
+        settingsRemoteFields.visibility = if (remote) View.VISIBLE else View.GONE
+        librarySyncBtn.visibility = if (client.isStandalone) View.GONE else View.VISIBLE
+        settingsServerMeta.text = if (client.isStandalone) {
+            "On this phone"
+        } else {
+            hostOf(client.baseUrl()).ifBlank { "Not connected" }
+        }
+        updateConnectivityUi()
     }
 
     private fun showMainScreen() {
-        connectView.visibility = View.GONE
         mainView.visibility = View.VISIBLE
         settingsServerInput.setText(settings.serverUrl)
         settingsFallbackInput.setText(settings.secondaryServerUrl)
-        settingsServerMeta.text = hostOf(client.baseUrl())
-        selectTab(Tab.LIBRARY)
+        applyStorageModeUi()
 
-        client.readCachedLibrary()?.let { cached -> applyLibrary(cached) }
-        client.readCachedIdeas()?.let { cached ->
-            exploreAdapter.submitList(cached.pins)
-            exploreCountMeta.text = "${cached.pins.size} ideas"
-            exploreEmpty.visibility = if (cached.pins.isEmpty()) View.VISIBLE else View.GONE
+        val initialLib = client.readCachedLibrary()
+        if (initialLib != null) {
+            applyLibrary(initialLib)
         }
+        if (!client.isStandalone) {
+            client.readCachedIdeas()?.let { cached ->
+                exploreAdapter.submitList(cached.pins)
+                exploreCountMeta.text = "${cached.pins.size} ideas"
+                exploreEmpty.visibility = if (cached.pins.isEmpty()) View.VISIBLE else View.GONE
+            }
+        }
+
+        val startOnExplore = client.isStandalone && (initialLib == null || initialLib.pins.isEmpty())
+        selectTab(if (startOnExplore) Tab.EXPLORE else Tab.LIBRARY)
 
         checkServerHealthAndRefresh(refreshIfBack = false)
         refreshLibrary(force = false)
@@ -1338,10 +1314,6 @@ class MainActivity : AppCompatActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     when {
-                        connectView.visibility == View.VISIBLE -> {
-                            isEnabled = false
-                            onBackPressedDispatcher.onBackPressed()
-                        }
                         currentTab == Tab.SEARCH && (searchQuery.isNotBlank() || searchInput.text.isNotBlank()) -> {
                             clearSearchState()
                         }
@@ -1649,6 +1621,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkServerHealthAndRefresh(refreshIfBack: Boolean) {
+        if (client.isStandalone) {
+            serverReachable = true
+            updateConnectivityUi()
+            return
+        }
         scope.launch {
             val healthy = client.checkHealth()
             serverReachable = healthy
@@ -1663,11 +1640,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun markReachable(reachable: Boolean) {
+        if (client.isStandalone) {
+            serverReachable = true
+            updateConnectivityUi()
+            return
+        }
         serverReachable = reachable
         updateConnectivityUi()
     }
 
     private fun updateConnectivityUi() {
+        if (client.isStandalone) {
+            offlineBanner.visibility = if (networkOnline) View.GONE else View.VISIBLE
+            offlineBannerText.text = "Offline · Local library available"
+            settingsConnLabel.text = "On-device"
+            applyEdgeInsets()
+            return
+        }
         val online = networkOnline && serverReachable
         offlineBanner.visibility = if (online || settings.serverUrl.isBlank()) View.GONE else View.VISIBLE
         applyEdgeInsets()
@@ -1679,48 +1668,34 @@ class MainActivity : AppCompatActivity() {
         settingsConnLabel.text = if (online) "Connected" else "Offline"
     }
 
-    private fun attemptConnect(rawUrl: String, fromSettings: Boolean) {
+    private fun attemptConnect(rawUrl: String) {
         val url = normalizeServerUrl(rawUrl)
         if (url.isBlank()) {
-            showConnectStatus("Enter a valid server URL", fromSettings)
+            showConnectStatus("Enter a valid server URL")
             return
         }
-        hideKeyboard(if (fromSettings) settingsServerInput else connectInput)
-        connectButton.isEnabled = false
-        showConnectStatus("Checking server...", fromSettings)
+        hideKeyboard(settingsServerInput)
+        showConnectStatus("Checking server...")
 
         scope.launch {
             client.checkServer(url).onSuccess {
                 settings.serverUrl = url
+                settings.useRemoteServer = true
                 settings.clearSyncState()
-                connectButton.isEnabled = true
                 markReachable(true)
-                if (fromSettings) {
-                    settingsServerMeta.text = hostOf(url)
-                    showConnectStatus("Connected to $url", fromSettings = true)
-                    refreshLibrary(force = true)
-                } else {
-                    connectStatus.visibility = View.GONE
-                    showMainScreen()
-                }
+                applyStorageModeUi()
+                showConnectStatus("Connected to $url")
+                refreshLibrary(force = true)
             }.onFailure { err ->
-                connectButton.isEnabled = true
-                if (fromSettings) {
-                    markReachable(false)
-                }
-                showConnectStatus(err.message ?: "Could not reach server", fromSettings)
+                markReachable(false)
+                showConnectStatus(err.message ?: "Could not reach server")
             }
         }
     }
 
-    private fun showConnectStatus(message: String, fromSettings: Boolean) {
-        if (fromSettings) {
-            settingsStatusText.visibility = View.VISIBLE
-            settingsStatusText.text = message
-        } else {
-            connectStatus.visibility = View.VISIBLE
-            connectStatus.text = message
-        }
+    private fun showConnectStatus(message: String) {
+        settingsStatusText.visibility = View.VISIBLE
+        settingsStatusText.text = message
     }
 
     private fun refreshLibrary(force: Boolean) {
@@ -2224,16 +2199,54 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
+        githubTokenBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (settings.githubToken.isNotBlank()) View.VISIBLE else View.GONE
+            setPadding(0, dp(10), 0, 0)
+        }
+        val tokenLabel = TextView(this).apply {
+            text = "GitHub token (optional, private repo)"
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
+        val tokenRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        githubTokenInput = EditText(this).apply {
+            hint = "github_pat_..."
+            styleField(this)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setText(settings.githubToken)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val saveTokenBtn = secondaryButton("Save") {
+            settings.githubToken = githubTokenInput.text.toString()
+            hideKeyboard(githubTokenInput)
+            checkForUpdates(force = true, showToast = true)
+        }
+        tokenRow.addView(githubTokenInput)
+        tokenRow.addView(saveTokenBtn)
+        githubTokenBox.addView(tokenLabel)
+        githubTokenBox.addView(tokenRow)
+
         statusBox.addView(updateStatusText)
         statusBox.addView(updateNotesText)
         statusBox.addView(updateProgressTrack)
         statusBox.addView(actionRow)
+        statusBox.addView(githubTokenBox)
         panel.addView(statusBox)
         return panel
     }
 
     private fun checkForUpdates(force: Boolean, showToast: Boolean) {
-        if (updateCheckRunning || settings.serverUrl.isBlank()) return
+        if (updateCheckRunning) return
+        if (!client.isStandalone && settings.serverUrl.isBlank()) return
         updateCheckRunning = true
         updateCheckBtn.isEnabled = false
         updateStatusText.text = "Checking for updates..."
@@ -2272,6 +2285,15 @@ class MainActivity : AppCompatActivity() {
         if (status.error != null) {
             updateStatusText.text = status.error
             updateNotesText.visibility = View.GONE
+            val maybePrivate = client.isStandalone && (
+                status.error.contains("404", ignoreCase = true) ||
+                    status.error.contains("401", ignoreCase = true) ||
+                    status.error.contains("403", ignoreCase = true) ||
+                    status.error.contains("private", ignoreCase = true)
+                )
+            if (maybePrivate) {
+                githubTokenBox.visibility = View.VISIBLE
+            }
         } else if (installable && latest != null) {
             val sizeLabel = if (latest.apkSize > 0L) " · ${formatBytes(latest.apkSize)}" else ""
             updateStatusText.text = "Update available: ${latest.version}$sizeLabel"
@@ -2380,7 +2402,11 @@ class MainActivity : AppCompatActivity() {
         metricTransfer.text = formatBytes(snap.networkBytes)
         metricSaved304.text = "${snap.notModifiedCount}"
         metricDiskCache.text = formatBytes(images.diskBytes())
-        settingsServerMeta.text = hostOf(client.baseUrl())
+        settingsServerMeta.text = if (client.isStandalone) {
+            "On this phone"
+        } else {
+            hostOf(client.baseUrl()).ifBlank { "Not connected" }
+        }
         logStats("settings_view")
     }
 

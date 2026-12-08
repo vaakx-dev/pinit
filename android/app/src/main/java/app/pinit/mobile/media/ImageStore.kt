@@ -3,6 +3,7 @@ package app.pinit.mobile.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
 import android.widget.ImageView
 import app.pinit.mobile.R
@@ -217,6 +218,13 @@ class ImageStore(
     }
 
     private suspend fun fetchAndDecode(url: String, targetWidth: Int): Bitmap? {
+        if (url.startsWith("file://")) {
+            val localFile = Uri.parse(url).path?.let { File(it) } ?: return null
+            if (!localFile.exists() || localFile.length() <= 0L) return null
+            stats.recordCacheHit()
+            return decodeSampled(localFile, targetWidth)
+        }
+
         val diskFile = File(diskDir, sha256(url))
         if (diskFile.exists() && diskFile.length() > 0L) {
             diskFile.setLastModified(System.currentTimeMillis())

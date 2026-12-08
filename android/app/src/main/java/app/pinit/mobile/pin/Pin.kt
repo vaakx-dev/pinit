@@ -120,7 +120,14 @@ data class ImportResult(
 )
 
 fun resolveUrl(baseUrl: String, path: String): String {
-    if (path.startsWith("http://") || path.startsWith("https://")) return path
+    if (
+        path.startsWith("http://") ||
+        path.startsWith("https://") ||
+        path.startsWith("file://") ||
+        path.startsWith("content://")
+    ) {
+        return path
+    }
     val cleanBase = baseUrl.trimEnd('/')
     val cleanPath = if (path.startsWith("/")) path else "/$path"
     return "$cleanBase$cleanPath"

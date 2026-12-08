@@ -15,6 +15,8 @@ private const val KEY_SHOW_TITLES = "show_titles"
 private const val KEY_RECENT_SEARCHES = "recent_searches"
 private const val KEY_UPDATE_CHANNEL = "update_channel"
 private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+private const val KEY_USE_REMOTE_SERVER = "use_remote_server"
+private const val KEY_GITHUB_TOKEN = "github_token"
 private const val MAX_RECENT_SEARCHES = 10
 
 class SettingsStore(context: Context) {
@@ -72,6 +74,18 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
         set(value) {
             prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, value).apply()
+        }
+
+    var useRemoteServer: Boolean
+        get() = prefs.getBoolean(KEY_USE_REMOTE_SERVER, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_USE_REMOTE_SERVER, value).apply()
+        }
+
+    var githubToken: String
+        get() = prefs.getString(KEY_GITHUB_TOKEN, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_GITHUB_TOKEN, value.trim()).apply()
         }
 
     val recentSearches: List<String>
