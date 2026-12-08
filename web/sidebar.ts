@@ -125,7 +125,9 @@ function highlightActive() {
   const current = location.hash.slice(2) || "feed";
   const tab = current.startsWith("pin/") ? activeSection() : sectionForRoute(current);
   for (const node of document.querySelectorAll<HTMLElement>("[data-route]")) {
-    node.classList.toggle("active", node.dataset.route === current);
+    const route = node.dataset.route;
+    const isMatch = route === current || (route === "settings" && current.startsWith("settings/"));
+    node.classList.toggle("active", isMatch);
   }
   for (const node of document.querySelectorAll<HTMLElement>("[data-tab]")) {
     node.classList.toggle("active", node.dataset.tab === tab);

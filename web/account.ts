@@ -6,7 +6,7 @@ import { startSync } from "./library.ts";
 import { openMenu, type MenuItem } from "./menu.ts";
 import { openPhoneDialog } from "./phone.ts";
 import { onThisPc, state } from "./state.ts";
-import { toastError } from "./toast.ts";
+import { toast, toastError } from "./toast.ts";
 import { hasAvailableUpdate } from "./updates.ts";
 
 const LOGIN_POLL_MS = 2000;
@@ -156,20 +156,55 @@ function renderMobileStatus() {
   slot.replaceChildren(pill);
 }
 
-function renderAccount() {
-  const account = $("account");
+function footerAccountButton() {
   if (!state.me.loggedIn) {
-    account.replaceChildren(loginPrompt());
-  } else {
-    account.replaceChildren(
-      el(
-        "div",
-        { className: "account-chip" },
-        icon(CircleUser),
-        el("span", { className: "name", textContent: state.me.username ?? "" }),
-      ),
+    if (!onThisPc) {
+      const msg = "Log in to Pinterest in Firefox on your PC.";
+      return button(msg, LogIn, () => toast(msg, LogIn), {
+        className: "icon-button footer-action",
+        iconOnly: true,
+      });
+    }
+    const waiting = Boolean(loginController);
+    const label = waiting ? "Waiting for login…" : "Log in to Pinterest";
+    const login = button(
+      label,
+      waiting ? RefreshCw : LogIn,
+      () => {
+        open("https://www.pinterest.com/login/", "_blank");
+        void waitForLogin();
+        renderAccount();
+      },
+      { className: waiting ? "icon-button footer-action spinning" : "icon-button footer-action", iconOnly: true },
     );
+    login.disabled = waiting;
+    return login;
   }
+
+  const username = state.me.username ?? "";
+  const handle = username ? `@${username}` : "Account";
+  const accountBtn = button(
+    username ? `Account (${handle})` : "Account",
+    CircleUser,
+    (event) => {
+      const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
+      const items: MenuItem[] = [
+        {
+          label: state.sync.running ? "Syncing with Pinterest…" : "Sync with Pinterest",
+          icon: RefreshCw,
+          run: () => startSync(),
+        },
+      ];
+      openMenu(items, box.left, box.top - 72, handle);
+    },
+    { className: "icon-button footer-action", iconOnly: true },
+  );
+  accountBtn.title = handle;
+  return accountBtn;
+}
+
+function renderAccount() {
+  $("account").replaceChildren(footerAccountButton());
   renderMobileStatus();
 }
 

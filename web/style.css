@@ -310,29 +310,32 @@ a { color: inherit; text-decoration: none; }
 
 .side-footer {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 10px;
+  align-items: center;
+  gap: 4px;
+  padding-top: 8px;
   border-top: 1px solid var(--hairline);
 }
-.side-footer .button,
-.side-footer .footer-action { width: 100%; justify-content: center; }
-.account { display: flex; flex-direction: column; gap: 6px; }
-.account-chip {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  padding: 0 10px;
+.account { display: inline-flex; align-items: center; }
+.side-footer .icon-button {
+  width: 30px;
   height: 30px;
-  line-height: 1;
   border-radius: var(--radius);
+}
+.side-footer .icon-button .icon { width: 16px; height: 16px; }
+.side-footer .icon-button.active {
   background: var(--surface);
-  font-size: 13.5px;
-  font-weight: 500;
   color: var(--text);
 }
-.account-chip .icon { width: 15px; height: 15px; color: var(--muted); }
+.side-footer .icon-button:disabled { opacity: 0.45; cursor: default; }
+.footer-settings {
+  position: relative;
+  margin-left: auto;
+}
+.footer-settings .update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
 body[data-booting="true"] .side-footer,
 body[data-booting="true"] #folder-tree,
 body[data-booting="true"] #board-tree { opacity: 0.35; pointer-events: none; }

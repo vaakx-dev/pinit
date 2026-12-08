@@ -56,7 +56,7 @@ async function openPhoneDialog() {
 
 function setUpPhone() {
   const phoneButton = $("phone-button");
-  phoneButton.prepend(icon(Smartphone));
+  phoneButton.replaceChildren(icon(Smartphone));
   phoneButton.addEventListener("click", () => openPhoneDialog().catch(toastError));
 }
 

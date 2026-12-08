@@ -29,8 +29,12 @@ let searchScope: SearchScope = "search";
 function updateSettingsBadge() {
   const node = document.getElementById("settings-button");
   if (!node) return;
+  const available = hasAvailableUpdate();
+  const label = available ? "Settings (update available)" : "Settings";
+  node.title = label;
+  node.ariaLabel = label;
   let dot = node.querySelector<HTMLElement>(".update-dot");
-  if (hasAvailableUpdate()) {
+  if (available) {
     if (!dot) {
       dot = el("span", { className: "update-dot", ariaLabel: "Update available" });
       node.append(dot);
@@ -42,7 +46,7 @@ function updateSettingsBadge() {
 
 function setUpChrome() {
   $("home-link").prepend(icon(House));
-  $("settings-button").prepend(icon(Settings));
+  $("settings-button").replaceChildren(icon(Settings));
   for (const tab of $("tabs").querySelectorAll<HTMLElement>("[data-tab]")) {
     tab.prepend(icon(TAB_ICONS[tab.dataset.tab as keyof typeof TAB_ICONS]));
   }
