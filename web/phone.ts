@@ -3,6 +3,7 @@ import type { PhoneConnection } from "../shared/types.ts";
 import { api } from "./api.ts";
 import { $, button, el, icon } from "./dom.ts";
 import { toastError } from "./toast.ts";
+import { apkDownloadLink, latestApkInfo } from "./updates.ts";
 
 function addressRow(label: string, value: string) {
   return el(
@@ -39,13 +40,16 @@ async function openPhoneDialog() {
       className: "pwa-tip",
       textContent: "Tip: Open in Safari or Chrome and tap Share → Add to Home Screen to install Pinit as an app.",
     });
-    dialog.replaceChildren(
+    const apk = latestApkInfo();
+    const content: HTMLElement[] = [
       head("Open on your phone"),
       code,
       el("p", { className: "dialog-note", textContent: "Scan with Tailscale enabled on your phone, or enter:" }),
       ...rows,
-      pwaTip,
-    );
+    ];
+    if (apk) content.push(apkDownloadLink(apk));
+    content.push(pwaTip);
+    dialog.replaceChildren(...content);
   }
   dialog.showModal();
 }

@@ -77,6 +77,8 @@ import app.pinit.mobile.ui.showUndoSnackbar
 import app.pinit.mobile.ui.styleField
 import app.pinit.mobile.ui.surfaceDrawable
 import app.pinit.mobile.ui.toggleRow
+import app.pinit.mobile.update.AppUpdater
+import app.pinit.mobile.update.UpdateStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -85,6 +87,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private enum class Tab(val label: String, val iconRes: Int) {
     LIBRARY("Library", R.drawable.ic_library),
@@ -126,6 +129,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var client: PinitClient
     private lateinit var images: ImageStore
     private lateinit var connectivity: ConnectivityObserver
+    private lateinit var updater: AppUpdater
     private lateinit var detailDialog: PinDetailDialog
     private lateinit var shareSheet: ShareSheet
 
@@ -136,6 +140,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bottomBar: View
     private lateinit var offlineBanner: LinearLayout
     private lateinit var offlineBannerText: TextView
+    private lateinit var updateBanner: LinearLayout
+    private lateinit var updateBannerText: TextView
+    private lateinit var updateBannerInstallBtn: TextView
     private lateinit var libraryHeader: LinearLayout
     private lateinit var exploreHeader: LinearLayout
     private lateinit var searchChrome: LinearLayout
@@ -195,6 +202,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsFallbackInput: EditText
     private lateinit var settingsStatusText: TextView
     private lateinit var settingsConnLabel: TextView
+    private lateinit var updateStatusText: TextView
+    private lateinit var updateNotesText: TextView
+    private lateinit var updateProgressTrack: FrameLayout
+    private lateinit var updateProgressFill: View
+    private lateinit var updateCheckBtn: TextView
+    private lateinit var updateInstallBtn: TextView
+    private var latestUpdateStatus: UpdateStatus? = null
+    private var updateCheckRunning = false
+    private var updateDownloadRunning = false
+    private var updateBannerDismissed = false
+    private var startupUpdateChecked = false
+    private var pendingInstallApk: File? = null
     private lateinit var diagnosticsBody: LinearLayout
     private lateinit var diagnosticsChevron: ImageView
     private var diagnosticsExpanded = false
@@ -226,6 +245,7 @@ class MainActivity : AppCompatActivity() {
         client = PinitClient(this, settings, stats)
         images = ImageStore(this, client.http, stats)
         connectivity = ConnectivityObserver(this)
+        updater = AppUpdater(this, client)
         detailDialog = PinDetailDialog(
             this,
             scope,
@@ -274,6 +294,15 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         connectivity.stop()
         super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val apk = pendingInstallApk
+        if (apk != null && apk.exists() && updater.canInstallPackages()) {
+            pendingInstallApk = null
+            launchApkInstall(apk)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -331,9 +360,11 @@ class MainActivity : AppCompatActivity() {
             dp(20) + connectBottom,
         )
 
-        val bannerVisible = offlineBanner.visibility == View.VISIBLE
-        offlineBanner.setPadding(0, if (bannerVisible) topInsetPx else 0, 0, 0)
-        val headerTopExtra = if (bannerVisible) 0 else topInsetPx
+        val offlineVisible = offlineBanner.visibility == View.VISIBLE
+        val updateVisible = updateBanner.visibility == View.VISIBLE
+        offlineBanner.setPadding(0, if (offlineVisible) topInsetPx else 0, 0, 0)
+        updateBanner.setPadding(0, if (!offlineVisible && updateVisible) topInsetPx else 0, 0, 0)
+        val headerTopExtra = if (offlineVisible || updateVisible) 0 else topInsetPx
         libraryHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
         exploreHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
         settingsHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
@@ -448,7 +479,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         offlineBanner = buildOfflineBanner()
+        updateBanner = buildUpdateBanner()
         container.addView(offlineBanner)
+        container.addView(updateBanner)
 
         tabContent = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -527,6 +560,69 @@ class MainActivity : AppCompatActivity() {
         }
         row.addView(offlineBannerText)
         row.addView(retryTouch)
+        wrapper.addView(row)
+        wrapper.addView(hairlineDivider())
+        return wrapper
+    }
+
+    private fun buildUpdateBanner(): LinearLayout {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.SURFACE)
+            visibility = View.GONE
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(2), dp(4), dp(2))
+            minimumHeight = dp(48)
+        }
+        updateBannerText = TextView(this).apply {
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        updateBannerInstallBtn = TextView(this).apply {
+            text = "Install"
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(Palette.ON_INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = interactiveDrawable(Palette.INK, Radii.CONTROL, Palette.INK_RIPPLE)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minHeight = dp(36)
+            isClickable = true
+            isFocusable = true
+        }
+        val installTouch = FrameLayout(this).apply {
+            minimumHeight = dp(48)
+            minimumWidth = dp(48)
+            isClickable = true
+            isFocusable = true
+            addView(
+                updateBannerInstallBtn,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.CENTER
+                },
+            )
+            setOnClickListener { startApkUpdateDownload() }
+        }
+        val dismissBtn = headerIconButton(R.drawable.ic_close, "Dismiss update", Palette.MUTED) {
+            updateBannerDismissed = true
+            updateBanner.visibility = View.GONE
+            applyEdgeInsets()
+        }
+        row.addView(updateBannerText)
+        row.addView(installTouch)
+        row.addView(dismissBtn)
         wrapper.addView(row)
         wrapper.addView(hairlineDivider())
         return wrapper
@@ -1005,6 +1101,10 @@ class MainActivity : AppCompatActivity() {
         )
         col.addView(prefsPanel)
 
+        val (updatesHeader, _) = sectionHeader("App Updates", "v${BuildConfig.VERSION_NAME}")
+        col.addView(updatesHeader)
+        col.addView(buildUpdatesPanel())
+
         val (diagHeader, _) = sectionHeader("Storage & Diagnostics", "150 MB cap")
         col.addView(diagHeader)
 
@@ -1221,6 +1321,10 @@ class MainActivity : AppCompatActivity() {
 
         checkServerHealthAndRefresh(refreshIfBack = false)
         refreshLibrary(force = false)
+        if (settings.autoCheckUpdates && !startupUpdateChecked) {
+            startupUpdateChecked = true
+            checkForUpdates(force = false, showToast = false)
+        }
 
         pendingShareIntent?.let { intent ->
             pendingShareIntent = null
@@ -2016,6 +2120,257 @@ class MainActivity : AppCompatActivity() {
                 if (err.message?.contains("cancelled", ignoreCase = true) == true) return@onFailure
                 searchStatus.text = err.message ?: "Search failed"
             }
+        }
+    }
+
+    private fun buildUpdatesPanel(): LinearLayout {
+        val panel = panelContainer(paddingDp = 0)
+
+        val channelWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val channelLabel = TextView(this).apply {
+            text = "Channel"
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, 0, 0, dp(8))
+        }
+        val initialChannelIndex = if (settings.updateChannel == "nightly") 1 else 0
+        val (channelSegment, _) = segmentedControl(listOf("Stable", "Nightly"), initialChannelIndex) { index ->
+            val next = if (index == 1) "nightly" else "stable"
+            if (settings.updateChannel != next) {
+                settings.updateChannel = next
+                updateBannerDismissed = false
+                checkForUpdates(force = true, showToast = false)
+            }
+        }
+        channelWrap.addView(channelLabel)
+        channelWrap.addView(
+            channelSegment,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+        panel.addView(channelWrap)
+        panel.addView(hairlineDivider(insetDp = 14))
+
+        panel.addView(
+            toggleRow(
+                "Auto-check on startup",
+                "Check for new releases when Pinit opens",
+                settings.autoCheckUpdates,
+            ) { enabled ->
+                settings.autoCheckUpdates = enabled
+            },
+        )
+        panel.addView(hairlineDivider(insetDp = 14))
+
+        val statusBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        updateStatusText = TextView(this).apply {
+            text = "Up to date"
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        updateNotesText = TextView(this).apply {
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 3
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, 0)
+        }
+        updateProgressTrack = FrameLayout(this).apply {
+            background = surfaceDrawable(Palette.RAISED, 999)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(4),
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        updateProgressFill = View(this).apply {
+            background = surfaceDrawable(Palette.INK, 999)
+            layoutParams = FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT)
+        }
+        updateProgressTrack.addView(updateProgressFill)
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        updateCheckBtn = secondaryButton("Check for updates") {
+            checkForUpdates(force = true, showToast = true)
+        }
+        updateInstallBtn = primaryButton("Download & Install") {
+            startApkUpdateDownload()
+        }.apply {
+            visibility = View.GONE
+        }
+        actionRow.addView(
+            updateCheckBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        actionRow.addView(
+            updateInstallBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+            },
+        )
+
+        statusBox.addView(updateStatusText)
+        statusBox.addView(updateNotesText)
+        statusBox.addView(updateProgressTrack)
+        statusBox.addView(actionRow)
+        panel.addView(statusBox)
+        return panel
+    }
+
+    private fun checkForUpdates(force: Boolean, showToast: Boolean) {
+        if (updateCheckRunning || settings.serverUrl.isBlank()) return
+        updateCheckRunning = true
+        updateCheckBtn.isEnabled = false
+        updateStatusText.text = "Checking for updates..."
+        val channel = settings.updateChannel
+        scope.launch {
+            updater.check(channel, force).onSuccess { status ->
+                updateCheckRunning = false
+                updateCheckBtn.isEnabled = true
+                latestUpdateStatus = status
+                renderUpdateState(status)
+                if (showToast) {
+                    val msg = when {
+                        status.error != null -> status.error
+                        status.androidUpdateAvailable && status.latest?.hasApk == true ->
+                            "Update ${status.latest.version} available"
+                        else -> "Pinit is up to date"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                updateCheckRunning = false
+                updateCheckBtn.isEnabled = true
+                updateStatusText.text = err.message ?: "Update check failed"
+                updateNotesText.visibility = View.GONE
+                updateInstallBtn.visibility = View.GONE
+                if (showToast) {
+                    Toast.makeText(this@MainActivity, err.message ?: "Update check failed", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun renderUpdateState(status: UpdateStatus) {
+        val latest = status.latest
+        val installable = status.androidUpdateAvailable && latest != null && latest.hasApk
+        if (status.error != null) {
+            updateStatusText.text = status.error
+            updateNotesText.visibility = View.GONE
+        } else if (installable && latest != null) {
+            val sizeLabel = if (latest.apkSize > 0L) " · ${formatBytes(latest.apkSize)}" else ""
+            updateStatusText.text = "Update available: ${latest.version}$sizeLabel"
+            if (latest.notes.isNotBlank()) {
+                updateNotesText.visibility = View.VISIBLE
+                updateNotesText.text = latest.notes
+            } else {
+                updateNotesText.visibility = View.GONE
+            }
+        } else {
+            val label = latest?.version?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+            updateStatusText.text = "Up to date$label"
+            updateNotesText.visibility = View.GONE
+        }
+
+        updateInstallBtn.visibility = if (installable) View.VISIBLE else View.GONE
+        val showBanner = installable && !updateBannerDismissed
+        updateBanner.visibility = if (showBanner) View.VISIBLE else View.GONE
+        if (showBanner && latest != null) {
+            updateBannerText.text = "Update ${latest.version} available"
+        }
+        applyEdgeInsets()
+    }
+
+    private fun startApkUpdateDownload() {
+        if (updateDownloadRunning) return
+        val status = latestUpdateStatus
+        val channel = status?.channel ?: settings.updateChannel
+        updateDownloadRunning = true
+        updateCheckBtn.isEnabled = false
+        updateInstallBtn.isEnabled = false
+        updateBannerInstallBtn.isEnabled = false
+        updateProgressTrack.visibility = View.VISIBLE
+        setDownloadProgress(0L, status?.latest?.apkSize ?: 0L)
+        updateStatusText.text = "Downloading update..."
+        updateBannerText.text = "Downloading update..."
+
+        scope.launch {
+            updater.download(channel) { downloaded, total ->
+                val resolvedTotal = if (total > 0L) total else (status?.latest?.apkSize ?: 0L)
+                runOnUiThread {
+                    setDownloadProgress(downloaded, resolvedTotal)
+                }
+            }.onSuccess { apkFile ->
+                updateDownloadRunning = false
+                updateCheckBtn.isEnabled = true
+                updateInstallBtn.isEnabled = true
+                updateBannerInstallBtn.isEnabled = true
+                updateProgressTrack.visibility = View.GONE
+                updateStatusText.text = "Download complete"
+                promptOrLaunchApkInstall(apkFile)
+            }.onFailure { err ->
+                updateDownloadRunning = false
+                updateCheckBtn.isEnabled = true
+                updateInstallBtn.isEnabled = true
+                updateBannerInstallBtn.isEnabled = true
+                updateProgressTrack.visibility = View.GONE
+                val msg = err.message ?: "Download failed"
+                updateStatusText.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                latestUpdateStatus?.let { renderUpdateState(it) }
+            }
+        }
+    }
+
+    private fun setDownloadProgress(downloaded: Long, total: Long) {
+        val fraction = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0.15f
+        val percent = (fraction * 100f).toInt()
+        val label = if (total > 0L) "Downloading... $percent%" else "Downloading ${formatBytes(downloaded)}..."
+        updateStatusText.text = label
+        updateBannerText.text = label
+        updateProgressTrack.post {
+            val trackWidth = updateProgressTrack.width
+            if (trackWidth > 0) {
+                val lp = updateProgressFill.layoutParams
+                lp.width = (trackWidth * fraction).toInt().coerceAtLeast(dp(6))
+                updateProgressFill.layoutParams = lp
+            }
+        }
+    }
+
+    private fun promptOrLaunchApkInstall(apkFile: File) {
+        if (!updater.canInstallPackages()) {
+            pendingInstallApk = apkFile
+            showConfirmDialog(
+                title = "Allow app installs",
+                message = "Enable \"Install unknown apps\" for Pinit to install this update.",
+                confirmLabel = "Open Settings",
+            ) {
+                updater.openInstallPermissionSettings()
+            }
+            return
+        }
+        launchApkInstall(apkFile)
+    }
+
+    private fun launchApkInstall(apkFile: File) {
+        updater.launchInstaller(apkFile).onFailure { err ->
+            Toast.makeText(this, err.message ?: "Could not open installer", Toast.LENGTH_LONG).show()
         }
     }
 

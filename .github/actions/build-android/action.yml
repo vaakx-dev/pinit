@@ -1,0 +1,104 @@
+name: Build Android APK
+description: Set up JDK 21, Android SDK 35, Gradle cache, optional signing, build release APK, and write update-manifest.json.
+
+inputs:
+  channel:
+    required: true
+  version-name:
+    required: true
+  version-code:
+    required: true
+  commit:
+    required: true
+  notes:
+    required: true
+  output-dir:
+    required: true
+  keystore-base64:
+    required: false
+    default: ""
+  keystore-password:
+    required: false
+    default: ""
+  key-alias:
+    required: false
+    default: ""
+  key-password:
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: "21"
+
+    - name: Install Android SDK 35
+      shell: bash
+      run: |
+        SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
+        yes | "$SDKMANAGER" --licenses >/dev/null || true
+        "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+    - uses: gradle/actions/setup-gradle@v4
+
+    - name: Decode Android signing keystore
+      if: inputs.keystore-base64 != ''
+      shell: bash
+      env:
+        ANDROID_KEYSTORE_BASE64: ${{ inputs.keystore-base64 }}
+      run: |
+        printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/pinit-release.jks"
+        echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/pinit-release.jks" >> "$GITHUB_ENV"
+
+    - name: Build Android release APK
+      shell: bash
+      working-directory: android
+      env:
+        ANDROID_KEYSTORE_PASSWORD: ${{ inputs.keystore-password }}
+        ANDROID_KEY_ALIAS: ${{ inputs.key-alias }}
+        ANDROID_KEY_PASSWORD: ${{ inputs.key-password }}
+        VERSION_NAME: ${{ inputs.version-name }}
+        VERSION_CODE: ${{ inputs.version-code }}
+        CHANNEL: ${{ inputs.channel }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        chmod +x gradlew
+        ./gradlew assembleRelease \
+          "-PPINIT_VERSION_NAME=${VERSION_NAME}" \
+          "-PPINIT_VERSION_CODE=${VERSION_CODE}" \
+          "-PPINIT_CHANNEL=${CHANNEL}" \
+          --no-daemon
+        mkdir -p "$OUTPUT_DIR"
+        cp app/build/outputs/apk/release/app-release.apk "$OUTPUT_DIR/pinit-android.apk"
+
+    - name: Generate update-manifest.json
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        VERSION_NAME: ${{ inputs.version-name }}
+        VERSION_CODE: ${{ inputs.version-code }}
+        COMMIT: ${{ inputs.commit }}
+        NOTES: ${{ inputs.notes }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        jq -n \
+          --arg channel "$CHANNEL" \
+          --arg version "$VERSION_NAME" \
+          --argjson versionCode "$VERSION_CODE" \
+          --arg commit "$COMMIT" \
+          --arg publishedAt "$PUBLISHED_AT" \
+          --arg notes "$NOTES" \
+          --arg apkAsset "pinit-android.apk" \
+          '{
+            channel: $channel,
+            version: $version,
+            versionCode: $versionCode,
+            commit: $commit,
+            publishedAt: $publishedAt,
+            notes: $notes,
+            apkAsset: $apkAsset
+          }' > "$OUTPUT_DIR/update-manifest.json"

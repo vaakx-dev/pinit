@@ -1199,6 +1199,85 @@ progress::-moz-progress-bar { background: var(--ink); }
   font-size: 12px !important;
 }
 
+/* Updates dialog */
+.update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink);
+  flex: none;
+}
+.update-meta {
+  display: flex;
+  flex-direction: column;
+  margin: 0 -14px 10px;
+}
+.update-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  padding: 6px 14px;
+}
+.update-row + .update-row::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 1px;
+  background: var(--hairline);
+}
+.update-label {
+  font-size: 13px;
+  color: var(--muted);
+}
+.update-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.update-channels {
+  margin-bottom: 0;
+}
+.update-status {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--raised);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.update-status-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.update-status-meta {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.update-notes {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.update-apk {
+  width: 100%;
+  margin-top: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Context menu & Mobile bottom sheets */
 .menu {
   position: fixed;

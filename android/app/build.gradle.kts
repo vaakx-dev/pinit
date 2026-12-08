@@ -7,15 +7,25 @@ android {
     namespace = "app.pinit.mobile"
     compileSdk = 35
 
+    val pinitVersionName = (project.findProperty("PINIT_VERSION_NAME") as String?)?.ifBlank { null } ?: "0.1.0"
+    val pinitVersionCode = (project.findProperty("PINIT_VERSION_CODE") as String?)?.toIntOrNull() ?: 10000
+    val pinitChannel = (project.findProperty("PINIT_CHANNEL") as String?)?.ifBlank { null } ?: "stable"
+
     defaultConfig {
         applicationId = "app.pinit.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = pinitVersionCode
+        versionName = pinitVersionName
+        buildConfigField("String", "UPDATE_CHANNEL", "\"$pinitChannel\"")
     }
 
-    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    buildFeatures {
+        buildConfig = true
+    }
+
+    val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.ifBlank { null }
+        ?: System.getenv("ANDROID_KEYSTORE_FILE")?.ifBlank { null }
     val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
     val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
     val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")

@@ -1,6 +1,7 @@
 package app.pinit.mobile.settings
 
 import android.content.Context
+import app.pinit.mobile.BuildConfig
 import org.json.JSONArray
 
 private const val PREFS_NAME = "pinit_settings"
@@ -12,6 +13,8 @@ private const val KEY_LAST_SYNCED_AT = "last_synced_at"
 private const val KEY_DATA_SAVER = "data_saver"
 private const val KEY_SHOW_TITLES = "show_titles"
 private const val KEY_RECENT_SEARCHES = "recent_searches"
+private const val KEY_UPDATE_CHANNEL = "update_channel"
+private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
 private const val MAX_RECENT_SEARCHES = 10
 
 class SettingsStore(context: Context) {
@@ -57,6 +60,18 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_SHOW_TITLES, true)
         set(value) {
             prefs.edit().putBoolean(KEY_SHOW_TITLES, value).apply()
+        }
+
+    var updateChannel: String
+        get() = normalizeChannel(prefs.getString(KEY_UPDATE_CHANNEL, BuildConfig.UPDATE_CHANNEL) ?: BuildConfig.UPDATE_CHANNEL)
+        set(value) {
+            prefs.edit().putString(KEY_UPDATE_CHANNEL, normalizeChannel(value)).apply()
+        }
+
+    var autoCheckUpdates: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATES, value).apply()
         }
 
     val recentSearches: List<String>
@@ -105,6 +120,9 @@ class SettingsStore(context: Context) {
             }
         }.getOrDefault(emptyList())
     }
+
+    private fun normalizeChannel(raw: String): String =
+        if (raw.equals("nightly", ignoreCase = true)) "nightly" else "stable"
 
     private fun writeRecentSearches(queries: List<String>) {
         val array = JSONArray()

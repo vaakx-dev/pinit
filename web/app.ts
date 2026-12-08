@@ -11,6 +11,7 @@ import { refreshSavedIn } from "./pin-page.ts";
 import { isSelecting, stopSelecting } from "./selection.ts";
 import { renderSidebar, renderSyncIndicator, setUpSidebar } from "./sidebar.ts";
 import { onSyncChange, onThisPc, setSync, state } from "./state.ts";
+import { checkUpdatesQuietly, onUpdateChange, setUpUpdates } from "./updates.ts";
 import { currentView, route } from "./views.ts";
 
 type SearchScope = "search" | "mine";
@@ -105,6 +106,7 @@ async function boot() {
   setUpSidebar();
   setUpMenu();
   setUpPhone();
+  setUpUpdates();
   setUpDialogs();
   registerServiceWorker();
   showBootSkeleton();
@@ -126,6 +128,11 @@ async function boot() {
     renderMobileStatus();
   });
 
+  onUpdateChange(() => {
+    if (!booted) return;
+    renderMobileStatus();
+  });
+
   startNavigation(renderer);
 
   const [me, , sync] = await Promise.all([
@@ -142,6 +149,7 @@ async function boot() {
   renderAccount();
   renderSidebar();
   route();
+  void checkUpdatesQuietly();
   await watchSync();
 }
 
