@@ -10,6 +10,7 @@ interface Seed {
 const SEED_COUNT = 3;
 const LIBRARY_SEED_COUNT = 4;
 const LEGACY_UPLOAD_PREFIX = "upload:";
+const ENCRYPTED_PIN_PREFIX = "e1_";
 
 function isSeed(value: unknown): value is Seed {
   if (!value || typeof value !== "object") return false;
@@ -29,16 +30,17 @@ function decodeBookmark(bookmark: string): Seed[] | null {
 
 function folderSeedPins(folderId: string): Seed[] {
   return db
-    .query<{ pin_id: string }, [string, string, string, number]>(
+    .query<{ pin_id: string }, [string, string, string, string, number]>(
       `WITH RECURSIVE tree(id) AS (
          SELECT ? UNION ALL SELECT f.id FROM folders f JOIN tree ON f.parent_id = tree.id)
        SELECT pin_id FROM folder_pins
        WHERE folder_id IN (SELECT id FROM tree)
          AND pin_id NOT LIKE ? || '%'
          AND pin_id NOT LIKE ? || '%'
+         AND pin_id NOT LIKE ? || '%'
        GROUP BY pin_id ORDER BY MAX(added_at) DESC LIMIT ?`,
     )
-    .all(folderId, UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, SEED_COUNT)
+    .all(folderId, UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, ENCRYPTED_PIN_PREFIX, SEED_COUNT)
     .map((row) => ({ pinId: row.pin_id, bookmark: null }));
 }
 
@@ -51,33 +53,33 @@ function pickUnique(target: string[], candidates: readonly string[], limit: numb
 
 function librarySeedPins(): Seed[] {
   const perFolder = db
-    .query<{ pin_id: string }, [string, string, number]>(
+    .query<{ pin_id: string }, [string, string, string, number]>(
       `SELECT pin_id FROM (
          SELECT folder_id, pin_id, added_at,
                 ROW_NUMBER() OVER (PARTITION BY folder_id ORDER BY added_at DESC) AS rank
          FROM folder_pins
-         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
+         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
        )
        WHERE rank = 1
        ORDER BY added_at DESC
        LIMIT ?`,
     )
-    .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, LIBRARY_SEED_COUNT)
+    .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, ENCRYPTED_PIN_PREFIX, LIBRARY_SEED_COUNT)
     .map((row) => row.pin_id);
 
   const perBoard = db
-    .query<{ pin_id: string }, [string, string, number]>(
+    .query<{ pin_id: string }, [string, string, string, number]>(
       `SELECT pin_id FROM (
          SELECT board_id, pin_id, position,
                 ROW_NUMBER() OVER (PARTITION BY board_id ORDER BY position ASC) AS rank
          FROM placements
-         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
+         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
        )
        WHERE rank = 1
        ORDER BY position ASC
        LIMIT ?`,
     )
-    .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, LIBRARY_SEED_COUNT)
+    .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, ENCRYPTED_PIN_PREFIX, LIBRARY_SEED_COUNT)
     .map((row) => row.pin_id);
 
   const selected: string[] = [];
@@ -90,24 +92,24 @@ function librarySeedPins(): Seed[] {
 
   if (selected.length < LIBRARY_SEED_COUNT) {
     const recentFolderPins = db
-      .query<{ pin_id: string }, [string, string, number]>(
+      .query<{ pin_id: string }, [string, string, string, number]>(
         `SELECT pin_id FROM folder_pins
-         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
+         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
          GROUP BY pin_id ORDER BY MAX(added_at) DESC LIMIT ?`,
       )
-      .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, LIBRARY_SEED_COUNT * 2)
+      .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, ENCRYPTED_PIN_PREFIX, LIBRARY_SEED_COUNT * 2)
       .map((row) => row.pin_id);
     pickUnique(selected, recentFolderPins, LIBRARY_SEED_COUNT);
   }
 
   if (selected.length < LIBRARY_SEED_COUNT) {
     const recentPlacements = db
-      .query<{ pin_id: string }, [string, string, number]>(
+      .query<{ pin_id: string }, [string, string, string, number]>(
         `SELECT pin_id FROM placements
-         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
+         WHERE pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%' AND pin_id NOT LIKE ? || '%'
          GROUP BY pin_id ORDER BY MIN(position) ASC LIMIT ?`,
       )
-      .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, LIBRARY_SEED_COUNT * 2)
+      .all(UPLOAD_ID_PREFIX, LEGACY_UPLOAD_PREFIX, ENCRYPTED_PIN_PREFIX, LIBRARY_SEED_COUNT * 2)
       .map((row) => row.pin_id);
     pickUnique(selected, recentPlacements, LIBRARY_SEED_COUNT);
   }

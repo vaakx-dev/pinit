@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="page">#141414</color>
+    <color name="canvas">#1A1A1A</color>
+    <color name="surface">#1F1F1F</color>
+    <color name="raised">#2A2A2A</color>
+    <color name="raised_hover">#363636</color>
+    <color name="selected">#4A4A4A</color>
+    <color name="border">#343434</color>
+    <color name="hairline">#303030</color>
+    <color name="indicator">#8CF2F2F2</color>
+    <color name="switch_off">#5A5A5A</color>
+    <color name="text_primary">#F2F2F2</color>
+    <color name="text_muted">#969696</color>
+    <color name="on_ink">#141414</color>
+    <color name="ripple_mono">#1AF2F2F2</color>
+</resources>

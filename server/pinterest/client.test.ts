@@ -260,4 +260,67 @@ describe("Pinterest client", () => {
     globalThis.fetch = mockFetch(async () => jsonResponse({}, 404));
     expect(await client.oembedPin("https://www.pinterest.com/pin/000/")).toBeNull();
   });
+
+  it("falls back to BaseSearchResource for e1_ encrypted pin IDs and returns empty page on unknown 404", async () => {
+    const client = createPinterestClient(async () => ({ cookies: [], userAgent: "TestAgent" }));
+    const seenPaths: string[] = [];
+    let searchQuery = "";
+
+    globalThis.fetch = mockFetch(async (input) => {
+      const url = new URL(String(input));
+      seenPaths.push(url.pathname);
+      if (url.pathname.includes("/RelatedPinFeedResource/")) {
+        const { options } = JSON.parse(url.searchParams.get("data") ?? "{}");
+        if (options.pin === "999999999") return jsonResponse({ resource_response: { message: "Pin not found." } }, 404);
+        return jsonResponse({
+          resource_response: {
+            data: [
+              {
+                id: "e1_encrypted_pin_abc",
+                type: "pin",
+                seo_alt_text: "minimalist wooden chair",
+                images: {
+                  "236x": { url: "https://i.pinimg.com/236x/a.jpg", width: 236, height: 300 },
+                  "474x": { url: "https://i.pinimg.com/474x/a.jpg", width: 474, height: 600 },
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (url.pathname.includes("/BaseSearchResource/")) {
+        const { options } = JSON.parse(url.searchParams.get("data") ?? "{}");
+        searchQuery = options.query;
+        return jsonResponse({
+          resource_response: {
+            bookmark: "search-bm",
+            data: {
+              results: [
+                {
+                  id: "e1_similar_pin_1",
+                  type: "pin",
+                  title: "Oak Chair",
+                  images: {
+                    "236x": { url: "https://i.pinimg.com/236x/b.jpg", width: 236, height: 300 },
+                    "474x": { url: "https://i.pinimg.com/474x/b.jpg", width: 474, height: 600 },
+                  },
+                },
+              ],
+            },
+          },
+        });
+      }
+      return jsonResponse({ resource_response: { data: [] } });
+    });
+
+    await client.relatedPins("1114570607815334682", null);
+    const fromEncrypted = await client.relatedPins("e1_encrypted_pin_abc", null);
+    expect(searchQuery).toBe("minimalist wooden chair");
+    expect(fromEncrypted.pins.map((pin) => pin.id)).toEqual(["e1_similar_pin_1"]);
+    expect(fromEncrypted.bookmark).toBe("search-bm");
+    expect(seenPaths).toEqual(["/resource/RelatedPinFeedResource/get/", "/resource/BaseSearchResource/get/"]);
+
+    expect(await client.relatedPins("e1_unknown_id", null)).toEqual({ pins: [], bookmark: null });
+    expect(await client.relatedPins("999999999", null)).toEqual({ pins: [], bookmark: null });
+  });
 });

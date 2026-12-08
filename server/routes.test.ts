@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { brotliDecompressSync } from "node:zlib";
+import { brotliDecompressSync, inflateSync } from "node:zlib";
 import type { Server } from "bun";
 import type { Library, Page, Pin, SyncStatus } from "../shared/types.ts";
 
@@ -60,12 +60,21 @@ afterAll(() => {
 });
 
 describe("server API & static serving", () => {
-  test("GET /api/sync returns sync status with no-store", async () => {
+  test("GET /api/sync returns sync status with ETag and 304 Not Modified", async () => {
     const response = await fetch(`${baseUrl}/api/sync`);
     expect(response.status).toBe(200);
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Cache-Control")).toBe("no-cache");
+    const etag = response.headers.get("ETag");
+    expect(etag).toBeTruthy();
     const body = (await response.json()) as SyncStatus;
     expect(body).toEqual({ running: false, syncedAt: null, error: null });
+
+    const notModified = await fetch(`${baseUrl}/api/sync`, {
+      headers: { "If-None-Match": etag! },
+    });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(etag);
+    expect(await notModified.text()).toBe("");
   });
 
   test("GET /api/library omits sync, returns ETag and 304, and invalidates on mutations and bumpLibraryVersion", async () => {
@@ -108,7 +117,7 @@ describe("server API & static serving", () => {
     expect(afterBump.headers.get("ETag")).not.toBe(etag2);
   });
 
-  test("compresses responses >= 1024 bytes with br or gzip and Vary: Accept-Encoding", async () => {
+  test("compresses responses >= 512 bytes with br, gzip, or deflate and Vary: Accept-Encoding", async () => {
     const folder = libraryModule.createFolder("Large Set", null);
     libraryModule.addPins(Array.from({ length: 10 }, (_, index) => samplePin(index)), folder.id);
 
@@ -134,12 +143,78 @@ describe("server API & static serving", () => {
     const gzipDecoded = JSON.parse(new TextDecoder().decode(Bun.gunzipSync(gzipBytes))) as Library;
     expect(Object.keys(gzipDecoded.pins)).toHaveLength(10);
 
+    const deflateResponse = await fetch(`${baseUrl}/api/library`, {
+      headers: { "Accept-Encoding": "deflate" },
+      decompress: false,
+    });
+    expect(deflateResponse.status).toBe(200);
+    expect(deflateResponse.headers.get("Content-Encoding")).toBe("deflate");
+    expect(deflateResponse.headers.get("Vary")).toContain("Accept-Encoding");
+    const deflateBytes = new Uint8Array(await deflateResponse.arrayBuffer());
+    const deflateDecoded = JSON.parse(inflateSync(deflateBytes).toString("utf8")) as Library;
+    expect(Object.keys(deflateDecoded.pins)).toHaveLength(10);
+
     const smallResponse = await fetch(`${baseUrl}/api/sync`, {
-      headers: { "Accept-Encoding": "br, gzip" },
+      headers: { "Accept-Encoding": "br, gzip, deflate" },
       decompress: false,
     });
     expect(smallResponse.status).toBe(200);
     expect(smallResponse.headers.get("Content-Encoding")).toBeNull();
+  });
+
+  test("serves local uploads with immutable Cache-Control, ETag/304, and disk-cached ?w= WebP thumbnails", async () => {
+    const uploadsModule = await import("./uploads.ts");
+    const folder = libraryModule.createFolder("Upload Test", null);
+    const magick = Bun.which("magick");
+    let sampleBytes: Uint8Array;
+    let contentType = "image/png";
+    let sourceUrl = "https://example.com/sample.png";
+    if (magick) {
+      const samplePath = path.join(tempDir, "sample-800x600.jpg");
+      Bun.spawnSync([magick, "-size", "800x600", "plasma:fractal", "-quality", "92", samplePath]);
+      sampleBytes = new Uint8Array(await Bun.file(samplePath).arrayBuffer());
+      contentType = "image/jpeg";
+      sourceUrl = "https://example.com/sample.jpg";
+    } else {
+      sampleBytes = new Uint8Array(await Bun.file(path.join(import.meta.dir, "..", "web", "apple-touch-icon.png")).arrayBuffer());
+    }
+    const pin = await uploadsModule.storeImportedImage({
+      bytes: sampleBytes,
+      contentType,
+      title: "Sample",
+      link: null,
+      sourceUrl,
+      folderId: folder.id,
+    });
+
+    const full = await fetch(`${baseUrl}${pin.originalImage}`);
+    expect(full.status).toBe(200);
+    expect(full.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    const fullEtag = full.headers.get("ETag");
+    expect(fullEtag).toBeTruthy();
+    const fullBytes = new Uint8Array(await full.arrayBuffer());
+
+    const full304 = await fetch(`${baseUrl}${pin.originalImage}`, {
+      headers: { "If-None-Match": fullEtag! },
+    });
+    expect(full304.status).toBe(304);
+    expect(await full304.text()).toBe("");
+
+    const thumb = await fetch(`${baseUrl}${pin.originalImage}?w=360`);
+    expect(thumb.status).toBe(200);
+    expect(thumb.headers.get("Cache-Control")).toBe("public, max-age=31536000, immutable");
+    const thumbEtag = thumb.headers.get("ETag");
+    expect(thumbEtag).toBeTruthy();
+    const thumbBytes = new Uint8Array(await thumb.arrayBuffer());
+    if (magick) {
+      expect(thumb.headers.get("Content-Type")).toBe("image/webp");
+      expect(thumbBytes.byteLength).toBeLessThan(fullBytes.byteLength);
+    }
+
+    const thumb304 = await fetch(`${baseUrl}${pin.originalImage}?w=360`, {
+      headers: { "If-None-Match": thumbEtag! },
+    });
+    expect(thumb304.status).toBe(304);
   });
 
   test("serves PWA assets with Cache-Control: no-cache", async () => {

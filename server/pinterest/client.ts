@@ -25,6 +25,8 @@ interface RawPin {
   grid_title?: string;
   title?: string;
   description?: string;
+  seo_alt_text?: string;
+  auto_alt_text?: string;
   link?: string | null;
   dominant_color?: string;
 }
@@ -92,6 +94,9 @@ const MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 300;
 const MAX_BACKOFF_MS = 10_000;
 const BOARD_CONCURRENCY = 4;
+const ENCRYPTED_PIN_PREFIX = "e1_";
+const MAX_SEARCH_HINTS = 500;
+const SEARCH_HINT_MAX_LENGTH = 80;
 
 function headers(current: Session): Record<string, string> {
   const cookies = new Map(current.cookies);
@@ -181,11 +186,16 @@ function resolveImages(raw: RawPin): ResolvedImages | null {
   };
 }
 
+function firstText(values: readonly unknown[]) {
+  return values.map((candidate) => (typeof candidate === "string" ? candidate.trim() : "")).find(Boolean);
+}
+
 function toPin(raw: RawPin): Pin | null {
   if (!raw.id || (raw.type && raw.type !== "pin") || raw.is_promoted) return null;
   const images = resolveImages(raw);
   if (!images) return null;
-  const title = [raw.grid_title, raw.title, raw.description?.slice(0, 100)].map((text) => text?.trim()).find(Boolean);
+  const description = typeof raw.description === "string" ? raw.description.slice(0, 100) : "";
+  const title = firstText([raw.grid_title, raw.title, description]);
   return {
     id: raw.id,
     title: title ?? "",
@@ -197,6 +207,15 @@ function toPin(raw: RawPin): Pin | null {
 
 function extractPinId(url: string) {
   return url.match(/\/pin\/(\d+)/)?.[1] ?? null;
+}
+
+function isEncryptedPinId(pinId: string) {
+  return pinId.startsWith(ENCRYPTED_PIN_PREFIX);
+}
+
+function searchHintFor(raw: RawPin): string | null {
+  const text = firstText([raw.grid_title, raw.title, raw.seo_alt_text, raw.auto_alt_text, raw.description]);
+  return text ? text.slice(0, SEARCH_HINT_MAX_LENGTH).trim() : null;
 }
 
 function nextBookmark(response: ResourceResponse<unknown>) {
@@ -217,6 +236,27 @@ function paged(options: Options, bookmark: string | null): Options {
 function createPinterestClient(loadSession: () => Promise<Session> = readFirefoxSession) {
   let session: Session | null = null;
   let inflightRefresh: Promise<boolean> | null = null;
+  const searchHints = new Map<string, string>();
+
+  function rememberHints(items: unknown) {
+    if (!Array.isArray(items)) return;
+    for (const item of items as RawPin[]) {
+      if (!item?.id) continue;
+      const hint = searchHintFor(item);
+      if (!hint) continue;
+      searchHints.delete(item.id);
+      searchHints.set(item.id, hint);
+      if (searchHints.size > MAX_SEARCH_HINTS) {
+        const oldest = searchHints.keys().next().value;
+        if (oldest !== undefined) searchHints.delete(oldest);
+      }
+    }
+  }
+
+  function pageFrom(items: unknown, response: ResourceResponse<unknown>): Page {
+    rememberHints(items);
+    return toPage(items, response);
+  }
 
   async function refreshSession(): Promise<boolean> {
     if (!inflightRefresh) {
@@ -263,6 +303,9 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
     }
     if (response.status === 401) throw new HttpError(401, "Log in to Pinterest first");
     const body: { resource_response?: ResourceResponse<T> } | null = await response.json().catch(() => null);
+    if (response.status === 404) {
+      throw new HttpError(404, body?.resource_response?.message ?? "Pinterest pin or resource not found");
+    }
     if (!response.ok || !body?.resource_response) {
       throw new HttpError(502, body?.resource_response?.message ?? `Pinterest answered ${response.status}`);
     }
@@ -284,7 +327,7 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
       static_feed: false,
     };
     const response = await call<RawPin[]>("GET", "UserHomefeedResource", paged(options, bookmark));
-    return toPage(response.data, response);
+    return pageFrom(response.data, response);
   }
 
   async function search(query: string, bookmark: string | null): Promise<Page> {
@@ -296,18 +339,36 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
       paged(options, bookmark),
       sourceUrl,
     );
-    return toPage(response.data?.results, response);
+    return pageFrom(response.data?.results, response);
+  }
+
+  async function relatedFallback(pinId: string, bookmark: string | null): Promise<Page> {
+    const hint = searchHints.get(pinId);
+    if (!hint) return { pins: [], bookmark: null };
+    try {
+      return await search(hint, bookmark);
+    } catch {
+      return { pins: [], bookmark: null };
+    }
   }
 
   async function relatedPins(pinId: string, bookmark: string | null): Promise<Page> {
+    if (isEncryptedPinId(pinId)) return relatedFallback(pinId, bookmark);
     const options = { pin: pinId, field_set_key: "react_grid_pin" };
-    const response = await call<RawPin[]>(
-      "GET",
-      "RelatedPinFeedResource",
-      paged(options, bookmark),
-      `/pin/${pinId}/`,
-    );
-    return toPage(response.data, response);
+    try {
+      const response = await call<RawPin[]>(
+        "GET",
+        "RelatedPinFeedResource",
+        paged(options, bookmark),
+        `/pin/${pinId}/`,
+      );
+      return pageFrom(response.data, response);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) {
+        return relatedFallback(pinId, bookmark);
+      }
+      throw error;
+    }
   }
 
   async function everyPage<T>(resource: string, options: Options, sourceUrl = "/"): Promise<T[]> {
@@ -350,13 +411,13 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
   async function boardPins(boardId: string, bookmark: string | null): Promise<Page> {
     const options = { board_id: boardId, field_set_key: "react_grid_pin", filter_section_pins: true, layout: "default" };
     const response = await call<RawPin[]>("GET", "BoardFeedResource", paged(options, bookmark));
-    return toPage(response.data, response);
+    return pageFrom(response.data, response);
   }
 
   async function sectionPins(sectionId: string, bookmark: string | null): Promise<Page> {
     const options = { section_id: sectionId, field_set_key: "react_grid_pin", is_own_profile_pins: true };
     const response = await call<RawPin[]>("GET", "BoardSectionPinsResource", paged(options, bookmark));
-    return toPage(response.data, response);
+    return pageFrom(response.data, response);
   }
 
   async function recommendations(type: "board" | "board_section", id: string, bookmark: string | null): Promise<Page> {
@@ -365,7 +426,7 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
       "BoardContentRecommendationResource",
       paged({ type, id }, bookmark),
     );
-    return toPage(response.data, response);
+    return pageFrom(response.data, response);
   }
 
   function boardIdeas(boardId: string, bookmark: string | null): Promise<Page> {
@@ -388,7 +449,7 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
     const feed = category || "featured";
     const options = { feed, is_category_feed: true };
     const response = await call<RawPin[]>("GET", "CategoryFeedResource", paged(options, bookmark ?? null), "/ideas/");
-    return toPage(response.data, response);
+    return pageFrom(response.data, response);
   }
 
   async function publicBoard(owner: string, slug: string): Promise<PublicBoard> {
@@ -416,7 +477,7 @@ function createPinterestClient(loadSession: () => Promise<Session> = readFirefox
       layout: "default",
     };
     const response = await call<RawPin[]>("GET", "BoardFeedResource", paged(options, bookmark ?? null), boardUrl || "/");
-    return toPage(response.data, response);
+    return pageFrom(response.data, response);
   }
 
   async function oembedPin(pinUrl: string): Promise<Pin | null> {

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pinit</string>
+    <string name="server_hint">http://100.x.y.z:4321</string>
+</resources>

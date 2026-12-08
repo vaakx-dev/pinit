@@ -153,7 +153,12 @@ function renderAccount() {
     account.replaceChildren(loginPrompt());
   } else {
     account.replaceChildren(
-      el("div", { className: "account-chip" }, icon(CircleUser), el("span", { className: "name", textContent: state.me.username ?? "" })),
+      el(
+        "div",
+        { className: "account-chip" },
+        icon(CircleUser),
+        el("span", { className: "name", textContent: state.me.username ?? "" }),
+      ),
     );
   }
   renderMobileStatus();

@@ -2,6 +2,7 @@ import type { BunRequest, Server } from "bun";
 import type { Me, PhoneConnection, Pin, Placement } from "../shared/types.ts";
 import { backupStatus, startBackup } from "./backup.ts";
 import { compressResponse } from "./compress.ts";
+import { matchesEtag } from "./etag.ts";
 import { folderIdeas, libraryIdeas } from "./folder-ideas.ts";
 import { HttpError } from "./http-error.ts";
 import { importFromUrl } from "./import-url.ts";
@@ -36,14 +37,6 @@ function api<Path extends string>(handler: Handler<Path>) {
   };
 }
 
-function matchesEtag(header: string | null, etag: string): boolean {
-  if (!header) return false;
-  return header
-    .split(",")
-    .map((tag) => tag.trim())
-    .some((tag) => tag === "*" || tag === etag || tag === `W/${etag}`);
-}
-
 function libraryResponse(request: Request): Response {
   const etag = `"v${library.getLibraryVersion()}"`;
   const headers = { ETag: etag, "Cache-Control": "no-cache" };
@@ -51,6 +44,16 @@ function libraryResponse(request: Request): Response {
     return new Response(null, { status: 304, headers: { ...headers, Vary: "Accept-Encoding" } });
   }
   return Response.json(library.getLibrary(), { headers });
+}
+
+function syncResponse(request: Request): Response {
+  const errorHash = syncStatus.error ? Bun.hash(syncStatus.error).toString(36) : "0";
+  const etag = `"sync-${syncStatus.running ? 1 : 0}-${syncStatus.syncedAt ?? 0}-${errorHash}"`;
+  const headers = { ETag: etag, "Cache-Control": "no-cache" };
+  if (matchesEtag(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, { status: 304, headers: { ...headers, Vary: "Accept-Encoding" } });
+  }
+  return Response.json(syncStatus, { headers });
 }
 
 function cached<T>(request: Request, load: (bookmark: string | null) => Promise<T>) {
@@ -135,7 +138,7 @@ export const routes = {
   },
   "/api/library": { GET: api((request) => libraryResponse(request)) },
   "/api/sync": {
-    GET: api(() => Response.json(syncStatus, { headers: { "Cache-Control": "no-store" } })),
+    GET: api((request) => syncResponse(request)),
     POST: api(() => void syncPinterest()),
   },
   "/api/pinterest-saves": { POST: api(async (request) => saveToPinterest(await request.json())) },
@@ -168,7 +171,7 @@ export const routes = {
   },
   "/uploads/:file": {
     GET: (request: BunRequest<"/uploads/:file">, server: Server<undefined>) =>
-      isAllowed(server.requestIP(request)?.address) ? serveUpload(request.params.file) : forbidden(),
+      isAllowed(server.requestIP(request)?.address) ? serveUpload(request, request.params.file) : forbidden(),
   },
   "/api/folders/:id/move-pins": {
     POST: api<"/api/folders/:id/move-pins">(async (request) => {

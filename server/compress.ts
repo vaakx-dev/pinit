@@ -1,6 +1,6 @@
-import { brotliCompressSync, constants } from "node:zlib";
+import { brotliCompressSync, constants, deflateSync } from "node:zlib";
 
-const MIN_COMPRESS_BYTES = 1024;
+const MIN_COMPRESS_BYTES = 512;
 const BROTLI_QUALITY = 4;
 
 const COMPRESSIBLE_TYPES = new Set([
@@ -27,10 +27,13 @@ function acceptsEncoding(header: string, encoding: string): boolean {
   return false;
 }
 
-function preferredEncoding(header: string | null): "br" | "gzip" | null {
+type Encoding = "br" | "gzip" | "deflate";
+
+function preferredEncoding(header: string | null): Encoding | null {
   if (!header) return null;
   if (acceptsEncoding(header, "br")) return "br";
   if (acceptsEncoding(header, "gzip")) return "gzip";
+  if (acceptsEncoding(header, "deflate")) return "deflate";
   return null;
 }
 
@@ -44,9 +47,12 @@ function appendVary(headers: Headers, value: string) {
   if (!parts.includes(value.toLowerCase())) headers.set("Vary", `${existing}, ${value}`);
 }
 
-function encode(bytes: Uint8Array<ArrayBuffer>, encoding: "br" | "gzip"): Uint8Array<ArrayBuffer> {
+function encode(bytes: Uint8Array<ArrayBuffer>, encoding: Encoding): Uint8Array<ArrayBuffer> {
   if (encoding === "br") {
     return new Uint8Array(brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: BROTLI_QUALITY } }));
+  }
+  if (encoding === "deflate") {
+    return new Uint8Array(deflateSync(bytes));
   }
   return Bun.gzipSync(bytes);
 }
