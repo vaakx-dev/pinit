@@ -1,6 +1,8 @@
 package app.pinit.mobile.net
 
 import android.content.Context
+import app.pinit.mobile.local.LocalLibraryStore
+import app.pinit.mobile.local.LocalMediaStore
 import app.pinit.mobile.pin.Folder
 import app.pinit.mobile.pin.ImportResult
 import app.pinit.mobile.pin.Library
@@ -41,6 +43,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -50,6 +53,7 @@ private const val HTTP_CACHE_BYTES = 25L * 1024L * 1024L
 private const val HEALTH_TIMEOUT_SECONDS = 4L
 private const val APK_DOWNLOAD_TIMEOUT_SECONDS = 120L
 private const val DOWNLOAD_BUFFER_BYTES = 16 * 1024
+private const val GITHUB_REPO = "vaakx-dev/pinit"
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 private val EMPTY_BODY: RequestBody = ByteArray(0).toRequestBody(null)
 
@@ -88,13 +92,25 @@ class PinitClient(
         .readTimeout(APK_DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
+    private val localMedia = LocalMediaStore(context)
+    private val localLibrary = LocalLibraryStore(context, localMedia)
+    private val directPinterest = DirectPinterestClient(http)
+
+    val isStandalone: Boolean
+        get() = !settings.useRemoteServer || settings.serverUrl.isBlank()
+
     var secondaryBaseUrl: String?
         get() = settings.secondaryServerUrl.ifBlank { null }
         set(value) {
             settings.secondaryServerUrl = value.orEmpty()
         }
 
+    fun close() {
+        localLibrary.close()
+    }
+
     fun baseUrl(): String {
+        if (isStandalone) return ""
         val primary = settings.serverUrl
         val secondary = settings.secondaryServerUrl
         val preferred = preferredBaseUrl
@@ -105,6 +121,7 @@ class PinitClient(
     }
 
     fun readCachedLibrary(): Library? {
+        if (isStandalone) return runCatching { localLibrary.getLibrary() }.getOrNull()
         val file = File(jsonCacheDir, "library.json")
         if (!file.exists()) return null
         return runCatching { parseLibrary(file.readText()) }.getOrNull()
@@ -127,6 +144,7 @@ class PinitClient(
     }
 
     suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
+        if (isStandalone) return@withContext true
         val candidates = candidateBaseUrls()
         for (candidate in candidates) {
             if (pingServer(candidate)) {
@@ -138,6 +156,7 @@ class PinitClient(
     }
 
     suspend fun triggerSync(): Result<Unit> = runNetwork {
+        if (isStandalone) return@runNetwork Unit
         withFailover { base ->
             val request = Request.Builder().url("$base/api/sync").post(EMPTY_BODY).build()
             execute(request) { response ->
@@ -148,6 +167,9 @@ class PinitClient(
     }
 
     suspend fun syncLibrary(force: Boolean): Result<LibraryFetch> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork LibraryFetch(localLibrary.getLibrary(), fromCache = true)
+        }
         val cached = readCachedLibrary()
         withFailover { base ->
             if (!force && cached != null && !syncChanged(base)) {
@@ -159,6 +181,10 @@ class PinitClient(
     }
 
     suspend fun ideas(bookmark: String?): Result<Page> = runNetwork {
+        if (isStandalone) {
+            val seeds = localLibrary.getSeedPins()
+            return@runNetwork directPinterest.fetchIdeas(seeds, bookmark).getOrThrow()
+        }
         val body = getJson("/api/feed/ideas", mapOf("bookmark" to bookmark))
         if (bookmark == null) {
             File(jsonCacheDir, "ideas.json").writeText(body)
@@ -169,6 +195,9 @@ class PinitClient(
     suspend fun fetchIdeas(bookmark: String? = null): Result<Page> = ideas(bookmark)
 
     suspend fun fetchHomeFeed(bookmark: String? = null): Result<Page> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork directPinterest.fetchExplore(null, bookmark).getOrThrow()
+        }
         parsePage(getJson("/api/feed", mapOf("bookmark" to bookmark)))
     }
 
@@ -177,10 +206,16 @@ class PinitClient(
 
     suspend fun fetchExplore(category: String? = null, bookmark: String? = null): Result<Page> =
         runNetwork {
+            if (isStandalone) {
+                return@runNetwork directPinterest.fetchExplore(category, bookmark).getOrThrow()
+            }
             parsePage(getJson("/api/explore", mapOf("category" to category, "bookmark" to bookmark)))
         }
 
     suspend fun search(query: String, bookmark: String?): Result<Page> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork directPinterest.search(query, bookmark).getOrThrow()
+        }
         cancelSearch()
         val body = getJson(
             path = "/api/search",
@@ -192,13 +227,20 @@ class PinitClient(
 
     fun cancelSearch() {
         activeSearchCall.getAndSet(null)?.cancel()
+        directPinterest.cancelSearch()
     }
 
     suspend fun related(pinId: String, bookmark: String?): Result<Page> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork directPinterest.related(pinId, bookmark).getOrThrow()
+        }
         parsePage(getJson("/api/pins/$pinId/related", mapOf("bookmark" to bookmark)))
     }
 
     suspend fun createFolder(name: String, parentId: String? = null): Result<Folder> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork localLibrary.createFolder(name, parentId)
+        }
         val payload = JSONObject().apply {
             put("name", name)
             if (parentId != null) put("parentId", parentId) else put("parentId", JSONObject.NULL)
@@ -207,12 +249,20 @@ class PinitClient(
     }
 
     suspend fun renameFolder(folderId: String, name: String): Result<Unit> = runNetwork {
+        if (isStandalone) {
+            localLibrary.renameFolder(folderId, name)
+            return@runNetwork Unit
+        }
         val payload = JSONObject().put("name", name).toString()
         patchJson("/api/folders/$folderId", payload)
         Unit
     }
 
     suspend fun deleteFolder(folderId: String): Result<Unit> = runNetwork {
+        if (isStandalone) {
+            localLibrary.deleteFolder(folderId)
+            return@runNetwork Unit
+        }
         withFailover { base ->
             val request = Request.Builder().url("$base/api/folders/$folderId").delete().build()
             execute(request) { response ->
@@ -223,6 +273,10 @@ class PinitClient(
     }
 
     suspend fun addPinToFolder(pin: Pin, folderId: String): Result<Unit> = runNetwork {
+        if (isStandalone) {
+            localLibrary.addPinToFolder(pin, folderId)
+            return@runNetwork Unit
+        }
         val payload = JSONObject().put("pins", JSONArray().put(pin.toJson())).toString()
         postJson("/api/folders/$folderId/pins", payload)
         Unit
@@ -230,6 +284,10 @@ class PinitClient(
 
     suspend fun movePin(pinId: String, fromFolderId: String, toFolderId: String): Result<Unit> =
         runNetwork {
+            if (isStandalone) {
+                localLibrary.movePin(pinId, fromFolderId, toFolderId)
+                return@runNetwork Unit
+            }
             val payload = JSONObject()
                 .put("pinIds", JSONArray().put(pinId))
                 .put("toFolderId", toFolderId)
@@ -239,6 +297,10 @@ class PinitClient(
         }
 
     suspend fun removePinFromFolder(pinId: String, folderId: String): Result<Unit> = runNetwork {
+        if (isStandalone) {
+            localLibrary.removePinFromFolder(pinId, folderId)
+            return@runNetwork Unit
+        }
         val payload = JSONObject().put("pinIds", JSONArray().put(pinId)).toString()
         withFailover { base ->
             val request = Request.Builder()
@@ -253,6 +315,12 @@ class PinitClient(
     }
 
     suspend fun importUrl(url: String, folderId: String?): Result<ImportResult> = runNetwork {
+        if (isStandalone) {
+            val pin = directPinterest.importUrl(url).getOrThrow()
+            val folder = resolveLocalImportFolder(folderId)
+            localLibrary.savePin(pin, folder.id)
+            return@runNetwork ImportResult(kind = "pin", imported = 1, folderName = folder.name)
+        }
         val payload = JSONObject().apply {
             put("url", url)
             if (!folderId.isNullOrBlank()) put("folderId", folderId)
@@ -268,6 +336,25 @@ class PinitClient(
         width: Int,
         height: Int,
     ): Result<Pin> = runNetwork {
+        if (isStandalone) {
+            val saved = localMedia.saveImage(bytes, filename)
+            val title = filename.substringBeforeLast('.').trim()
+            val localPin = Pin(
+                id = "local-${UUID.randomUUID()}",
+                title = title,
+                image = saved.fileUri,
+                smallImage = saved.thumbUri,
+                largeImage = saved.fileUri,
+                originalImage = saved.fileUri,
+                width = saved.width,
+                height = saved.height,
+                link = null,
+                color = "#1F1F1F",
+                folderIds = listOf(folderId),
+                savedAt = System.currentTimeMillis(),
+            )
+            return@runNetwork localLibrary.savePin(localPin, folderId)
+        }
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", filename, bytes.toRequestBody(mimeType.toMediaType()))
@@ -293,6 +380,15 @@ class PinitClient(
         currentVersionCode: Int,
         force: Boolean = false,
     ): Result<UpdateStatus> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork directPinterest.checkGitHubUpdate(
+                repo = GITHUB_REPO,
+                channel = channel,
+                token = settings.githubToken.ifBlank { null },
+                currentVersion = currentVersion,
+                currentVersionCode = currentVersionCode,
+            ).getOrThrow()
+        }
         val query = linkedMapOf<String, String?>(
             "channel" to channel,
             "currentVersion" to currentVersion,
@@ -307,6 +403,15 @@ class PinitClient(
         destFile: File,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): Result<File> = runNetwork {
+        if (isStandalone) {
+            return@runNetwork directPinterest.downloadGitHubApk(
+                repo = GITHUB_REPO,
+                channel = channel,
+                token = settings.githubToken.ifBlank { null },
+                destFile = destFile,
+                onProgress = onProgress,
+            ).getOrThrow()
+        }
         withFailover { base ->
             val url = buildUrl(base, "/api/update/apk", mapOf("channel" to channel))
             val request = Request.Builder().url(url).get().build()
@@ -349,6 +454,16 @@ class PinitClient(
         runCatching { http.cache?.evictAll() }
         jsonCacheDir.listFiles()?.forEach { it.delete() }
         settings.clearSyncState()
+    }
+
+    private fun resolveLocalImportFolder(folderId: String?): Folder {
+        val current = localLibrary.getLibrary().folders
+        if (!folderId.isNullOrBlank()) {
+            current.firstOrNull { it.id == folderId }?.let { return it }
+        }
+        return current.firstOrNull { it.name.equals("Saved", ignoreCase = true) }
+            ?: current.firstOrNull()
+            ?: localLibrary.createFolder("Saved")
     }
 
     private suspend fun pingServer(base: String): Boolean {
