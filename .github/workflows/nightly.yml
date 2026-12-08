@@ -1,0 +1,105 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.diff.outputs.should_build }}
+      short_sha: ${{ steps.diff.outputs.short_sha }}
+      prev_sha: ${{ steps.diff.outputs.prev_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for new commits since nightly tag
+        id: diff
+        run: |
+          HEAD_SHA=$(git rev-parse HEAD)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          NIGHTLY_SHA=$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' || true)
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "prev_sha=$NIGHTLY_SHA" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ "$HEAD_SHA" != "$NIGHTLY_SHA" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  nightly:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute nightly metadata
+        id: meta
+        env:
+          PREV_SHA: ${{ needs.check.outputs.prev_sha }}
+        run: |
+          BASE_VERSION=$(jq -r '.version // "0.1.0"' package.json)
+          TIMESTAMP=$(date -u +%Y%m%d%H%M)
+          VERSION_NAME="${BASE_VERSION}-nightly.${TIMESTAMP}"
+          VERSION_CODE=$(( $(date -u +%s) / 60 ))
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$HEAD_SHA" ]; then
+            NOTES=$(git log --pretty=format:"- %s (%h)" "${PREV_SHA}..HEAD")
+          else
+            NOTES=$(git log -n 5 --pretty=format:"- %s (%h)")
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<EOF"
+            echo "$NOTES"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build Android nightly APK and manifest
+        uses: ./.github/actions/build-android
+        with:
+          channel: nightly
+          version-name: ${{ steps.meta.outputs.version_name }}
+          version-code: ${{ steps.meta.outputs.version_code }}
+          commit: ${{ needs.check.outputs.short_sha }}
+          notes: ${{ steps.meta.outputs.notes }}
+          output-dir: ${{ runner.temp }}/release
+          keystore-base64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          keystore-password: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          key-alias: ${{ secrets.ANDROID_KEY_ALIAS }}
+          key-password: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Update nightly tag and publish prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          NOTES: ${{ steps.meta.outputs.notes }}
+          OUTPUT_DIR: ${{ runner.temp }}/release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f nightly "${{ github.sha }}"
+          git push -f origin refs/tags/nightly
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release edit nightly --title "Pinit Nightly (${VERSION_NAME})" --notes "$NOTES" --prerelease
+            gh release upload nightly "$OUTPUT_DIR/pinit-android.apk" "$OUTPUT_DIR/update-manifest.json" --clobber
+          else
+            gh release create nightly "$OUTPUT_DIR/pinit-android.apk" "$OUTPUT_DIR/update-manifest.json" --title "Pinit Nightly (${VERSION_NAME})" --notes "$NOTES" --prerelease
+          fi

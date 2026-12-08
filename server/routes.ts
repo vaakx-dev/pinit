@@ -12,6 +12,7 @@ import * as pinterest from "./pinterest/client.ts";
 import { syncPinterest } from "./sync.ts";
 import { syncStatus } from "./sync-status.ts";
 import { isAllowed, localNetworkAddress, tailscaleAddress, tailscaleMagicDns } from "./tailscale.ts";
+import { defaultUpdater } from "./updater.ts";
 import { serveUpload, uploadImage } from "./uploads.ts";
 
 export const PORT = 4321;
@@ -54,6 +55,18 @@ function syncResponse(request: Request): Response {
     return new Response(null, { status: 304, headers: { ...headers, Vary: "Accept-Encoding" } });
   }
   return Response.json(syncStatus, { headers });
+}
+
+function updateStatusResponse(request: Request) {
+  const params = new URL(request.url).searchParams;
+  const rawCode = params.get("currentVersionCode");
+  const parsedCode = rawCode !== null && rawCode !== "" ? Number(rawCode) : null;
+  return defaultUpdater.getStatus({
+    channel: params.get("channel"),
+    currentVersion: params.get("currentVersion"),
+    currentVersionCode: parsedCode !== null && Number.isFinite(parsedCode) ? parsedCode : null,
+    force: params.get("force") === "1" || params.get("force") === "true",
+  });
 }
 
 function cached<T>(request: Request, load: (bookmark: string | null) => Promise<T>) {
@@ -186,6 +199,22 @@ export const routes = {
     }),
   },
   "/api/backup": { GET: api(() => backupStatus) },
+  "/api/update/status": { GET: api((request) => updateStatusResponse(request)) },
+  "/api/update/channel": {
+    POST: api(async (request) => {
+      const body = (await request.json()) as { channel?: unknown };
+      return { channel: await defaultUpdater.setChannel(body.channel) };
+    }),
+  },
+  "/api/update/apply": {
+    POST: api(async (request) => {
+      const body = (await request.json().catch(() => ({}))) as { channel?: unknown };
+      return defaultUpdater.apply(body.channel);
+    }),
+  },
+  "/api/update/apk": {
+    GET: api((request) => defaultUpdater.streamApk(new URL(request.url).searchParams.get("channel"))),
+  },
   "/api/boards/:id/add-to-folders": {
     POST: api<"/api/boards/:id/add-to-folders">((request) => library.addBoardToFolders(request.params.id, null)),
   },

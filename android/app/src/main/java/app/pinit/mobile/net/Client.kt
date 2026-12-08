@@ -13,6 +13,8 @@ import app.pinit.mobile.pin.parsePage
 import app.pinit.mobile.pin.parsePin
 import app.pinit.mobile.pin.parseSyncStatus
 import app.pinit.mobile.settings.SettingsStore
+import app.pinit.mobile.update.UpdateStatus
+import app.pinit.mobile.update.parseUpdateStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -46,6 +48,8 @@ import kotlin.coroutines.resumeWithException
 
 private const val HTTP_CACHE_BYTES = 25L * 1024L * 1024L
 private const val HEALTH_TIMEOUT_SECONDS = 4L
+private const val APK_DOWNLOAD_TIMEOUT_SECONDS = 120L
+private const val DOWNLOAD_BUFFER_BYTES = 16 * 1024
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 private val EMPTY_BODY: RequestBody = ByteArray(0).toRequestBody(null)
 
@@ -78,6 +82,10 @@ class PinitClient(
     private val healthHttp: OkHttpClient = http.newBuilder()
         .connectTimeout(HEALTH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(HEALTH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    private val downloadHttp: OkHttpClient = http.newBuilder()
+        .readTimeout(APK_DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
     var secondaryBaseUrl: String?
@@ -275,6 +283,64 @@ class PinitClient(
                 requireSuccess(response)
                 stats.recordNetworkFetch()
                 parsePin(JSONObject(response.body?.string().orEmpty()))
+            }
+        }
+    }
+
+    suspend fun checkUpdate(
+        channel: String,
+        currentVersion: String,
+        currentVersionCode: Int,
+        force: Boolean = false,
+    ): Result<UpdateStatus> = runNetwork {
+        val query = linkedMapOf<String, String?>(
+            "channel" to channel,
+            "currentVersion" to currentVersion,
+            "currentVersionCode" to currentVersionCode.toString(),
+            "force" to if (force) "1" else null,
+        )
+        parseUpdateStatus(getJson("/api/update/status", query))
+    }
+
+    suspend fun downloadApk(
+        channel: String,
+        destFile: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): Result<File> = runNetwork {
+        withFailover { base ->
+            val url = buildUrl(base, "/api/update/apk", mapOf("channel" to channel))
+            val request = Request.Builder().url(url).get().build()
+            execute(request, client = downloadHttp) { response ->
+                requireSuccess(response)
+                stats.recordNetworkFetch()
+                val body = response.body ?: throw IOException("Empty APK response")
+                val totalBytes = body.contentLength()
+                destFile.parentFile?.mkdirs()
+                val tmpFile = File(destFile.parentFile, "${destFile.name}.tmp")
+                var downloaded = 0L
+                try {
+                    body.byteStream().use { input ->
+                        tmpFile.outputStream().use { output ->
+                            val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                downloaded += read
+                                onProgress(downloaded, totalBytes)
+                            }
+                        }
+                    }
+                    if (destFile.exists()) destFile.delete()
+                    if (!tmpFile.renameTo(destFile)) {
+                        tmpFile.copyTo(destFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    destFile
+                } catch (error: Throwable) {
+                    tmpFile.delete()
+                    throw error
+                }
             }
         }
     }

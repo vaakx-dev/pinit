@@ -1,4 +1,4 @@
-import { CircleUser, LogIn, RefreshCw, Smartphone } from "lucide";
+import { ArrowUpCircle, CircleUser, LogIn, RefreshCw, Smartphone } from "lucide";
 import type { Me } from "../shared/types.ts";
 import { api } from "./api.ts";
 import { $, button, el, icon } from "./dom.ts";
@@ -7,6 +7,7 @@ import { openMenu, type MenuItem } from "./menu.ts";
 import { openPhoneDialog } from "./phone.ts";
 import { onThisPc, state } from "./state.ts";
 import { toastError } from "./toast.ts";
+import { hasAvailableUpdate, openUpdatesDialog } from "./updates.ts";
 
 const LOGIN_POLL_MS = 2000;
 const MAX_LOGIN_ERRORS = 5;
@@ -111,6 +112,11 @@ function mobileAccountMenu(): MenuItem[] {
       run: () => openPhoneDialog(),
     });
   }
+  items.push({
+    label: hasAvailableUpdate() ? "Updates (available)" : "Updates",
+    icon: ArrowUpCircle,
+    run: () => openUpdatesDialog(),
+  });
   return items;
 }
 
@@ -141,6 +147,7 @@ function renderMobileStatus() {
     },
     { className: "mobile-status-pill" },
   );
+  if (hasAvailableUpdate()) pill.append(el("span", { className: "update-dot", ariaLabel: "Update available" }));
   pill.classList.toggle("spinning", running);
   pill.classList.toggle("has-error", Boolean(error));
   pill.classList.toggle("logged-out", !state.me.loggedIn);
