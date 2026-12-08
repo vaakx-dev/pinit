@@ -2,11 +2,13 @@ import type { BunRequest, Server } from "bun";
 import type { Me, PhoneConnection, Pin, Placement } from "../shared/types.ts";
 import { backupStatus, startBackup } from "./backup.ts";
 import { compressResponse } from "./compress.ts";
+import { defaultLogger, getDiagnostics } from "./diagnostics.ts";
 import { matchesEtag } from "./etag.ts";
 import { folderIdeas, libraryIdeas } from "./folder-ideas.ts";
 import { HttpError } from "./http-error.ts";
 import { importFromUrl } from "./import-url.ts";
 import * as library from "./library.ts";
+import { exportLibraryBackup, importLibraryBackup } from "./library-backup.ts";
 import { cachedPage } from "./page-cache.ts";
 import * as pinterest from "./pinterest/client.ts";
 import { syncPinterest } from "./sync.ts";
@@ -33,7 +35,11 @@ function api<Path extends string>(handler: Handler<Path>) {
       return compressResponse(request, response);
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 500;
-      return Response.json({ error: error instanceof Error ? error.message : String(error) }, { status });
+      const message = error instanceof Error ? error.message : String(error);
+      if (status >= 500) {
+        void defaultLogger.error(`${request.method} ${new URL(request.url).pathname} failed (${status}): ${message}`);
+      }
+      return Response.json({ error: message }, { status });
     }
   };
 }
@@ -199,6 +205,23 @@ export const routes = {
     }),
   },
   "/api/backup": { GET: api(() => backupStatus) },
+  "/api/backup/export": {
+    GET: api(() => {
+      const stamp = new Date().toISOString().slice(0, 10);
+      return Response.json(exportLibraryBackup(), {
+        headers: {
+          "Cache-Control": "no-store",
+          "Content-Disposition": `attachment; filename="pinit-backup-${stamp}.json"`,
+        },
+      });
+    }),
+  },
+  "/api/backup/import": {
+    POST: api(async (request) => importLibraryBackup(await request.text())),
+  },
+  "/api/diagnostics": {
+    GET: api(async () => Response.json(await getDiagnostics(), { headers: { "Cache-Control": "no-store" } })),
+  },
   "/api/update/status": { GET: api((request) => updateStatusResponse(request)) },
   "/api/update/channel": {
     POST: api(async (request) => {

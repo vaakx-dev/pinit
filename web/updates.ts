@@ -1,7 +1,8 @@
-import { ArrowUpCircle, Download, RefreshCw, Smartphone, X } from "lucide";
+import { Smartphone } from "lucide";
 import { api, query } from "./api.ts";
-import { $, button, el, icon } from "./dom.ts";
-import { toast, toastError } from "./toast.ts";
+import { el, icon } from "./dom.ts";
+import { preferences } from "./preferences.ts";
+import { toast } from "./toast.ts";
 
 type UpdateChannel = "stable" | "nightly";
 
@@ -13,6 +14,7 @@ interface LatestRelease {
   notes: string | null;
   hasApk: boolean;
   apkSize: number | null;
+  apkSha256?: string | null;
 }
 
 interface UpdateStatus {
@@ -40,6 +42,7 @@ interface ApkInfo {
   channel: UpdateChannel;
   version: string;
   size: number | null;
+  sha256: string | null;
 }
 
 const RESTART_POLL_MS = 1500;
@@ -48,7 +51,7 @@ const RESTART_TIMEOUT_MS = 60_000;
 let cachedStatus: UpdateStatus | null = null;
 let checking = false;
 let applying = false;
-let dialogError: string | null = null;
+let lastError: string | null = null;
 const listeners = new Set<() => void>();
 
 const notify = () => listeners.forEach((fn) => fn());
@@ -68,6 +71,10 @@ function versionText(version: string, commit: string) {
   return short ? `${version} (${short})` : version;
 }
 
+function updateState() {
+  return { status: cachedStatus, checking, applying, error: lastError };
+}
+
 function hasAvailableUpdate() {
   return Boolean(cachedStatus?.server.updateAvailable);
 }
@@ -78,12 +85,15 @@ function latestApkInfo(): ApkInfo | null {
     channel: cachedStatus.channel,
     version: cachedStatus.latest.version,
     size: cachedStatus.latest.apkSize,
+    sha256: cachedStatus.latest.apkSha256 ?? null,
   };
 }
 
 function onUpdateChange(fn: () => void) {
   listeners.add(fn);
-  return () => listeners.delete(fn);
+  return () => {
+    listeners.delete(fn);
+  };
 }
 
 async function fetchStatus(options: { channel?: UpdateChannel; force?: boolean } = {}) {
@@ -93,15 +103,50 @@ async function fetchStatus(options: { channel?: UpdateChannel; force?: boolean }
   })}`;
   const status = await api<UpdateStatus>(path);
   cachedStatus = status;
+  lastError = null;
   notify();
   return status;
 }
 
 async function checkUpdatesQuietly() {
+  if (!preferences().autoCheckUpdates) return;
   try {
     await fetchStatus();
   } catch {
     return;
+  }
+}
+
+async function checkForUpdates(options: { channel?: UpdateChannel; force?: boolean } = {}) {
+  if (checking || applying) return cachedStatus;
+  checking = true;
+  lastError = null;
+  notify();
+  try {
+    return await fetchStatus({ ...options, force: options.force ?? true });
+  } catch (error) {
+    lastError = error instanceof Error ? error.message : String(error);
+    return null;
+  } finally {
+    checking = false;
+    notify();
+  }
+}
+
+async function changeUpdateChannel(channel: UpdateChannel) {
+  if (checking || applying || cachedStatus?.channel === channel) return;
+  checking = true;
+  lastError = null;
+  notify();
+  try {
+    await api<{ channel: UpdateChannel }>("/api/update/channel", { method: "POST", body: { channel } });
+    await fetchStatus({ channel, force: true });
+    toast(`Switched update channel to ${channel === "nightly" ? "Nightly" : "Stable"}`);
+  } catch (error) {
+    lastError = error instanceof Error ? error.message : String(error);
+  } finally {
+    checking = false;
+    notify();
   }
 }
 
@@ -126,46 +171,15 @@ async function waitForServerRestart() {
     await delay(RESTART_POLL_MS);
   }
   applying = false;
-  dialogError = "Server is taking longer than expected to restart. Reload the page to reconnect.";
-  renderUpdatesDialog();
-}
-
-async function refreshDialogStatus(options: { channel?: UpdateChannel; force?: boolean } = {}) {
-  checking = true;
-  dialogError = null;
-  renderUpdatesDialog();
-  try {
-    await fetchStatus(options);
-  } catch (error) {
-    dialogError = error instanceof Error ? error.message : String(error);
-  } finally {
-    checking = false;
-    renderUpdatesDialog();
-  }
-}
-
-async function changeChannel(channel: UpdateChannel) {
-  if (checking || applying || cachedStatus?.channel === channel) return;
-  checking = true;
-  dialogError = null;
-  renderUpdatesDialog();
-  try {
-    await api<{ channel: UpdateChannel }>("/api/update/channel", { method: "POST", body: { channel } });
-    await fetchStatus({ channel, force: true });
-    toast(`Switched update channel to ${channel}`);
-  } catch (error) {
-    dialogError = error instanceof Error ? error.message : String(error);
-  } finally {
-    checking = false;
-    renderUpdatesDialog();
-  }
+  lastError = "Server is taking longer than expected to restart. Reload the page to reconnect.";
+  notify();
 }
 
 async function applyUpdate() {
   if (!cachedStatus || applying) return;
   applying = true;
-  dialogError = null;
-  renderUpdatesDialog();
+  lastError = null;
+  notify();
   try {
     const result = await api<ApplyResult>("/api/update/apply", {
       method: "POST",
@@ -173,8 +187,8 @@ async function applyUpdate() {
     });
     if (result.error) {
       applying = false;
-      dialogError = result.error;
-      renderUpdatesDialog();
+      lastError = result.error;
+      notify();
       return;
     }
     if (result.restarting || result.ok) {
@@ -182,76 +196,22 @@ async function applyUpdate() {
       return;
     }
     applying = false;
-    renderUpdatesDialog();
+    notify();
   } catch (error) {
     if (error instanceof Error && error.message.includes("Could not reach")) {
       void waitForServerRestart();
       return;
     }
     applying = false;
-    dialogError = error instanceof Error ? error.message : String(error);
-    renderUpdatesDialog();
+    lastError = error instanceof Error ? error.message : String(error);
+    notify();
   }
-}
-
-function channelControl(active: UpdateChannel) {
-  const makeOption = (channel: UpdateChannel, label: string) => {
-    const node = el("button", {
-      className: channel === active ? "segment active" : "segment",
-      type: "button",
-      textContent: label,
-      disabled: checking || applying,
-    });
-    node.setAttribute("aria-pressed", String(channel === active));
-    node.addEventListener("click", () => void changeChannel(channel));
-    return node;
-  };
-  return el("div", { className: "segments update-channels", role: "group", ariaLabel: "Update channel" }, makeOption("stable", "Stable"), makeOption("nightly", "Nightly"));
-}
-
-function statusSummary(status: UpdateStatus | null) {
-  if (applying) {
-    return el(
-      "div",
-      { className: "update-status" },
-      el("p", { className: "update-status-title", textContent: "Installing update and restarting…" }),
-      el("p", { className: "update-status-meta", textContent: "This page will reload automatically when Pinit is back." }),
-    );
-  }
-  if (dialogError) {
-    return el("div", { className: "update-status" }, el("p", { className: "update-status-title", textContent: dialogError }));
-  }
-  if (!status && checking) {
-    return el("div", { className: "update-status" }, el("p", { className: "update-status-title", textContent: "Checking for updates…" }));
-  }
-  if (!status) {
-    return el("div", { className: "update-status" }, el("p", { className: "update-status-title", textContent: "Unable to check updates right now." }));
-  }
-  if (status.error) {
-    return el("div", { className: "update-status" }, el("p", { className: "update-status-title", textContent: status.error }));
-  }
-
-  const parts: HTMLElement[] = [];
-  if (status.server.updateAvailable && status.latest) {
-    parts.push(
-      el("p", {
-        className: "update-status-title",
-        textContent: `Update available: ${versionText(status.latest.version, status.latest.commit)}`,
-      }),
-    );
-  } else {
-    parts.push(el("p", { className: "update-status-title", textContent: "Up to date" }));
-  }
-  if (status.latest?.notes) {
-    parts.push(el("p", { className: "update-notes", textContent: status.latest.notes.trim() }));
-  }
-  return el("div", { className: "update-status" }, ...parts);
 }
 
 function apkDownloadLink(apk: ApkInfo) {
   const size = formatBytes(apk.size);
   const meta = [apk.channel === "nightly" ? "Nightly" : "Stable", apk.version, size].filter(Boolean).join(" · ");
-  const link = el(
+  return el(
     "a",
     {
       className: "button secondary update-apk",
@@ -261,99 +221,20 @@ function apkDownloadLink(apk: ApkInfo) {
     icon(Smartphone),
     el("span", { textContent: `Download Android APK (${meta})` }),
   );
-  return link;
-}
-
-function renderUpdatesDialog() {
-  const dialog = $<HTMLDialogElement>("updates-dialog");
-  const close = button("Close", X, () => dialog.close(), { className: "icon-button", iconOnly: true });
-  const head = el("div", { className: "dialog-head" }, el("h2", { textContent: "Updates" }), close);
-
-  const channel: UpdateChannel = cachedStatus?.channel ?? "stable";
-  const currentVersion = cachedStatus ? versionText(cachedStatus.server.version, cachedStatus.server.commit) : "—";
-
-  const meta = el(
-    "div",
-    { className: "update-meta" },
-    el(
-      "div",
-      { className: "update-row" },
-      el("span", { className: "update-label", textContent: "Current version" }),
-      el("span", { className: "update-value", textContent: currentVersion }),
-    ),
-    el(
-      "div",
-      { className: "update-row" },
-      el("span", { className: "update-label", textContent: "Channel" }),
-      channelControl(channel),
-    ),
-  );
-
-  const checkBtn = button(checking ? "Checking…" : "Check now", RefreshCw, () => void refreshDialogStatus({ channel, force: true }), {
-    className: "button secondary",
-  });
-  checkBtn.disabled = checking || applying;
-  checkBtn.classList.toggle("spinning", checking);
-
-  const footer = el("div", { className: "dialog-buttons" }, checkBtn);
-  if (cachedStatus?.server.updateAvailable) {
-    const updateBtn = button(applying ? "Updating…" : "Update now", Download, () => void applyUpdate(), {
-      className: "button primary",
-    });
-    updateBtn.disabled = checking || applying;
-    footer.append(updateBtn);
-  }
-
-  const apk = latestApkInfo();
-  const children: HTMLElement[] = [head, meta, statusSummary(cachedStatus)];
-  if (apk) children.push(apkDownloadLink(apk));
-  children.push(footer);
-  dialog.replaceChildren(...children);
-}
-
-function openUpdatesDialog() {
-  const dialog = $<HTMLDialogElement>("updates-dialog");
-  dialogError = null;
-  renderUpdatesDialog();
-  if (!dialog.open) dialog.showModal();
-  if (!cachedStatus && !checking) void refreshDialogStatus();
-}
-
-function updateSidebarBadge() {
-  const node = document.getElementById("updates-button");
-  if (!node) return;
-  let dot = node.querySelector<HTMLElement>(".update-dot");
-  if (hasAvailableUpdate()) {
-    if (!dot) {
-      dot = el("span", { className: "update-dot", ariaLabel: "Update available" });
-      node.append(dot);
-    }
-  } else {
-    dot?.remove();
-  }
-}
-
-function setUpUpdates() {
-  const updatesButton = $("updates-button");
-  updatesButton.prepend(icon(ArrowUpCircle));
-  updatesButton.addEventListener("click", () => {
-    try {
-      openUpdatesDialog();
-    } catch (error) {
-      toastError(error);
-    }
-  });
-  onUpdateChange(updateSidebarBadge);
-  updateSidebarBadge();
 }
 
 export {
   apkDownloadLink,
+  applyUpdate,
+  changeUpdateChannel,
+  checkForUpdates,
   checkUpdatesQuietly,
+  formatBytes,
   hasAvailableUpdate,
   latestApkInfo,
   onUpdateChange,
-  openUpdatesDialog,
-  setUpUpdates,
+  shortCommit,
+  updateState,
+  versionText,
 };
-export type { ApkInfo, UpdateChannel, UpdateStatus };
+export type { ApkInfo, LatestRelease, UpdateChannel, UpdateStatus };

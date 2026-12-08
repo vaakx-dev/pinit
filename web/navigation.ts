@@ -38,6 +38,7 @@ const SECTION_FOR_TYPE: Record<string, string> = {
   boards: "boards",
   board: "boards",
   section: "boards",
+  settings: "settings",
 };
 
 const lifecycle = new WeakMap<HTMLElement, PageLifecycleHooks[]>();

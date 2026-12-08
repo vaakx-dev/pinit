@@ -1,21 +1,25 @@
 package app.pinit.mobile
 
+import android.app.Dialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
-import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -23,14 +27,13 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.StaggeredGridLayoutManager
@@ -49,6 +52,12 @@ import app.pinit.mobile.pin.LibraryFilter
 import app.pinit.mobile.pin.Pin
 import app.pinit.mobile.pin.PinDetailDialog
 import app.pinit.mobile.pin.PinGridAdapter
+import app.pinit.mobile.report.ProblemReportFlow
+import app.pinit.mobile.report.ShakeDetector
+import app.pinit.mobile.settings.BackupCodec
+import app.pinit.mobile.settings.SettingsCallbacks
+import app.pinit.mobile.settings.SettingsPanel
+import app.pinit.mobile.settings.SettingsSnapshot
 import app.pinit.mobile.settings.SettingsStore
 import app.pinit.mobile.settings.normalizeServerUrl
 import app.pinit.mobile.share.ShareSheet
@@ -61,11 +70,8 @@ import app.pinit.mobile.ui.dpF
 import app.pinit.mobile.ui.hairlineDivider
 import app.pinit.mobile.ui.headerIconButton
 import app.pinit.mobile.ui.interactiveDrawable
-import app.pinit.mobile.ui.metricTile
-import app.pinit.mobile.ui.panelContainer
 import app.pinit.mobile.ui.primaryButton
 import app.pinit.mobile.ui.secondaryButton
-import app.pinit.mobile.ui.sectionHeader
 import app.pinit.mobile.ui.segmentedControl
 import app.pinit.mobile.ui.showActionSheet
 import app.pinit.mobile.ui.showChoiceDialog
@@ -74,11 +80,12 @@ import app.pinit.mobile.ui.showMultiFolderDialog
 import app.pinit.mobile.ui.showPinQuickSheet
 import app.pinit.mobile.ui.showTextInputDialog
 import app.pinit.mobile.ui.showUndoSnackbar
-import app.pinit.mobile.ui.styleField
 import app.pinit.mobile.ui.surfaceDrawable
-import app.pinit.mobile.ui.toggleRow
 import app.pinit.mobile.update.AppUpdater
 import app.pinit.mobile.update.UpdateStatus
+import app.pinit.mobile.util.AppLog
+import app.pinit.mobile.util.CrashGuard
+import app.pinit.mobile.util.copyToClipboard as copySensitiveText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -145,7 +152,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var librarySyncBtn: ImageView
     private lateinit var exploreHeader: LinearLayout
     private lateinit var searchChrome: LinearLayout
-    private lateinit var settingsHeader: LinearLayout
+    private lateinit var settingsPanel: SettingsPanel
+    private lateinit var shakeDetector: ShakeDetector
+    private lateinit var problemReport: ProblemReportFlow
     private var topInsetPx = 0
     private var navBottomInsetPx = 0
     private var imeBottomInsetPx = 0
@@ -192,34 +201,17 @@ class MainActivity : AppCompatActivity() {
     private var searchLoading = false
     private var searchDebounceJob: Job? = null
 
-    private lateinit var settingsServerMeta: TextView
-    private lateinit var settingsLocalHint: TextView
-    private lateinit var settingsRemoteFields: LinearLayout
-    private lateinit var settingsServerInput: EditText
-    private lateinit var settingsFallbackInput: EditText
-    private lateinit var settingsStatusText: TextView
-    private lateinit var settingsConnLabel: TextView
-    private lateinit var updateStatusText: TextView
-    private lateinit var updateNotesText: TextView
-    private lateinit var updateProgressTrack: FrameLayout
-    private lateinit var updateProgressFill: View
-    private lateinit var updateCheckBtn: TextView
-    private lateinit var updateInstallBtn: TextView
-    private lateinit var githubTokenBox: LinearLayout
-    private lateinit var githubTokenInput: EditText
     private var latestUpdateStatus: UpdateStatus? = null
     private var updateCheckRunning = false
     private var updateDownloadRunning = false
+    private var updateDownloadedBytes = 0L
+    private var updateTotalBytes = 0L
+    private var downloadedApkFile: File? = null
+    private var showGithubTokenField = false
+    private var settingsStatusLine = ""
     private var updateBannerDismissed = false
     private var startupUpdateChecked = false
     private var pendingInstallApk: File? = null
-    private lateinit var diagnosticsBody: LinearLayout
-    private lateinit var diagnosticsChevron: ImageView
-    private var diagnosticsExpanded = false
-    private lateinit var metricHitRate: TextView
-    private lateinit var metricTransfer: TextView
-    private lateinit var metricSaved304: TextView
-    private lateinit var metricDiskCache: TextView
 
     private var library: Library = Library.EMPTY
     private val hiddenPinIds = mutableSetOf<String>()
@@ -235,7 +227,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) {
+            exportBackupToUri(uri)
+        }
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            importBackupFromUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashGuard.install(this)
         super.onCreate(savedInstanceState)
         window.applyEdgeToEdge()
 
@@ -245,6 +254,10 @@ class MainActivity : AppCompatActivity() {
         images = ImageStore(this, client.http, stats)
         connectivity = ConnectivityObserver(this)
         updater = AppUpdater(this, client)
+        problemReport = ProblemReportFlow(this)
+        shakeDetector = ShakeDetector(this) {
+            runOnUiThread { problemReport.promptOnShake() }
+        }
         detailDialog = PinDetailDialog(
             this,
             scope,
@@ -269,6 +282,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         showMainScreen()
+        maybeShowCrashRecovery()
     }
 
     override fun onStart() {
@@ -299,11 +313,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        syncShakeDetector()
+        refreshSettingsSnapshot()
         val apk = pendingInstallApk
         if (apk != null && apk.exists() && updater.canInstallPackages()) {
             pendingInstallApk = null
             launchApkInstall(apk)
         }
+    }
+
+    override fun onPause() {
+        shakeDetector.stop()
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -355,7 +376,7 @@ class MainActivity : AppCompatActivity() {
         val headerTopExtra = if (offlineVisible || updateVisible) 0 else topInsetPx
         libraryHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
         exploreHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
-        settingsHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
+        settingsPanel.applyTopInset(headerTopExtra)
         searchChrome.setPadding(dp(16), dp(10) + headerTopExtra, dp(16), dp(10))
 
         val imeOpen = imeBottomInsetPx > navBottomInsetPx
@@ -871,260 +892,141 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildSettingsPane(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Palette.CANVAS)
-        }
-
-        val (topRow, connLabel) = buildTopHeader("Settings", "Checking...")
-        settingsHeader = topRow
-        settingsConnLabel = connLabel
-        root.addView(topRow)
-        root.addView(hairlineDivider())
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Palette.CANVAS)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(2), dp(16), dp(20))
-        }
-
-        val (serverHeader, serverMeta) = sectionHeader("Storage & Sync")
-        settingsServerMeta = serverMeta
-        col.addView(serverHeader)
-
-        val serverPanel = panelContainer(paddingDp = 12)
-        val initialModeIndex = if (settings.useRemoteServer) 1 else 0
-        val (storageModeSegment, _) = segmentedControl(
-            listOf("On this phone", "Remote server"),
-            initialModeIndex,
-        ) { index ->
-            val remote = index == 1
-            if (settings.useRemoteServer != remote) {
-                settings.useRemoteServer = remote
-                applyStorageModeUi()
-                if (!remote) {
-                    currentFilter = LibraryFilter.All
-                    refreshLibrary(force = true)
-                } else if (settings.serverUrl.isNotBlank()) {
-                    checkServerHealthAndRefresh(refreshIfBack = true)
+        settingsPanel = SettingsPanel(
+            context = this,
+            settings = settings,
+            callbacks = object : SettingsCallbacks {
+                override fun onStorageModeChanged(useRemote: Boolean) {
+                    if (settings.useRemoteServer == useRemote) return
+                    settings.useRemoteServer = useRemote
+                    applyStorageModeUi()
+                    if (!useRemote) {
+                        currentFilter = LibraryFilter.All
+                        refreshLibrary(force = true)
+                    } else if (settings.serverUrl.isNotBlank()) {
+                        checkServerHealthAndRefresh(refreshIfBack = true)
+                    }
+                    refreshSettingsSnapshot()
                 }
-            }
-        }
-        serverPanel.addView(
-            storageModeSegment,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
-        )
 
-        settingsLocalHint = TextView(this).apply {
-            text = "On-device library · No server required"
-            includeFontPadding = false
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(dp(2), dp(10), dp(2), dp(2))
-        }
-        serverPanel.addView(settingsLocalHint)
+                override fun onSaveRemoteUrls(primary: String, secondary: String) {
+                    val fallback = normalizeServerUrl(secondary)
+                    settings.secondaryServerUrl = fallback
+                    client.secondaryBaseUrl = fallback.ifBlank { null }
+                    attemptConnect(primary)
+                }
 
-        settingsRemoteFields = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val primaryLabel = TextView(this).apply {
-            text = "Primary URL"
-            includeFontPadding = false
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(2), 0, dp(2), dp(6))
-        }
-        settingsServerInput = EditText(this).apply {
-            hint = getString(R.string.server_hint)
-            styleField(this)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-        }
-        val fallbackLabel = TextView(this).apply {
-            text = "Fallback URL (optional, LAN / Tailscale)"
-            includeFontPadding = false
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(2), dp(10), dp(2), dp(6))
-        }
-        settingsFallbackInput = EditText(this).apply {
-            hint = "http://192.168.1.10:4321"
-            styleField(this)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-        }
-        val serverActions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val saveServerBtn = primaryButton("Save & Connect") {
-            val fallback = normalizeServerUrl(settingsFallbackInput.text.toString())
-            settings.secondaryServerUrl = fallback
-            client.secondaryBaseUrl = fallback.ifBlank { null }
-            attemptConnect(settingsServerInput.text.toString())
-        }
-        val syncPinterestBtn = secondaryButton("Sync Pinterest") {
-            triggerPinterestSync()
-        }
-        serverActions.addView(saveServerBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(8)
-        })
-        serverActions.addView(syncPinterestBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                override fun onSyncPinterest() {
+                    triggerPinterestSync()
+                }
 
-        settingsStatusText = TextView(this).apply {
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            visibility = View.GONE
-            setPadding(dp(2), dp(10), dp(2), 0)
-        }
-        settingsRemoteFields.addView(primaryLabel)
-        settingsRemoteFields.addView(settingsServerInput)
-        settingsRemoteFields.addView(fallbackLabel)
-        settingsRemoteFields.addView(settingsFallbackInput)
-        settingsRemoteFields.addView(serverActions)
-        settingsRemoteFields.addView(settingsStatusText)
-        serverPanel.addView(settingsRemoteFields)
-        col.addView(serverPanel)
+                override fun onDataSaverChanged(enabled: Boolean) {
+                    settings.dataSaver = enabled
+                    libraryAdapter.notifyDataSetChanged()
+                    exploreAdapter.notifyDataSetChanged()
+                    searchAdapter.notifyDataSetChanged()
+                    refreshSettingsSnapshot()
+                }
 
-        val (prefsHeader, _) = sectionHeader("Preferences", "Local")
-        col.addView(prefsHeader)
+                override fun onShowTitlesChanged(enabled: Boolean) {
+                    settings.showTitles = enabled
+                    libraryAdapter.notifyDataSetChanged()
+                    exploreAdapter.notifyDataSetChanged()
+                    searchAdapter.notifyDataSetChanged()
+                    refreshSettingsSnapshot()
+                }
 
-        val prefsPanel = panelContainer(paddingDp = 0)
-        prefsPanel.addView(
-            toggleRow(
-                "Data saver thumbnails",
-                "Use 236px grid tiles to save mobile data",
-                settings.dataSaver,
-            ) { enabled ->
-                settings.dataSaver = enabled
-                libraryAdapter.notifyDataSetChanged()
-                exploreAdapter.notifyDataSetChanged()
-                searchAdapter.notifyDataSetChanged()
+                override fun onClearCache() {
+                    images.clear()
+                    client.clearCache()
+                    stats.reset()
+                    refreshSettingsSnapshot()
+                    Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
+                }
+
+                override fun onExportBackup() {
+                    exportBackupLauncher.launch("pinit-backup.json")
+                }
+
+                override fun onImportBackup() {
+                    importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                }
+
+                override fun onResetToDefaults() {
+                    settings.resetToDefaults()
+                    applyStorageModeUi()
+                    syncShakeDetector()
+                    libraryAdapter.notifyDataSetChanged()
+                    exploreAdapter.notifyDataSetChanged()
+                    searchAdapter.notifyDataSetChanged()
+                    refreshLibrary(force = true)
+                    refreshSettingsSnapshot()
+                    Toast.makeText(this@MainActivity, "Settings reset to defaults", Toast.LENGTH_SHORT).show()
+                }
+
+                override fun onOpenInstallPermission() {
+                    updater.openInstallPermissionSettings()
+                }
+
+                override fun onOpenAppPermissions() {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName"),
+                    )
+                    startActivity(intent)
+                }
+
+                override fun onShakeToReportChanged(enabled: Boolean) {
+                    settings.shakeToReport = enabled
+                    syncShakeDetector()
+                    refreshSettingsSnapshot()
+                }
+
+                override fun onReportProblem() {
+                    problemReport.startDirect()
+                }
+
+                override fun onCopyDiagnostics() {
+                    val summary = AppLog.buildDiagnosticsSummary(this@MainActivity)
+                    copySensitiveText(this@MainActivity, "Pinit diagnostics", summary, sensitive = true)
+                    Toast.makeText(this@MainActivity, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                }
+
+                override fun onExportDiagnostics() {
+                    exportDiagnosticsFile()
+                }
+
+                override fun onUpdateChannelChanged(channel: String) {
+                    if (settings.updateChannel == channel) return
+                    settings.updateChannel = channel
+                    updateBannerDismissed = false
+                    refreshSettingsSnapshot()
+                    checkForUpdates(force = true, showToast = false)
+                }
+
+                override fun onAutoCheckUpdatesChanged(enabled: Boolean) {
+                    settings.autoCheckUpdates = enabled
+                    refreshSettingsSnapshot()
+                }
+
+                override fun onUpdateAction() {
+                    val downloaded = downloadedApkFile
+                    if (downloaded != null && downloaded.exists()) {
+                        promptOrLaunchApkInstall(downloaded)
+                    } else if (latestUpdateStatus?.androidUpdateAvailable == true && latestUpdateStatus?.latest?.hasApk == true) {
+                        startApkUpdateDownload()
+                    } else {
+                        checkForUpdates(force = true, showToast = true)
+                    }
+                }
+
+                override fun onSaveGithubToken(token: String) {
+                    settings.githubToken = token
+                    checkForUpdates(force = true, showToast = true)
+                }
             },
         )
-        prefsPanel.addView(hairlineDivider(insetDp = 14))
-        prefsPanel.addView(
-            toggleRow(
-                "Show pin titles",
-                "Display captions under masonry tiles",
-                settings.showTitles,
-            ) { enabled ->
-                settings.showTitles = enabled
-                libraryAdapter.notifyDataSetChanged()
-                exploreAdapter.notifyDataSetChanged()
-                searchAdapter.notifyDataSetChanged()
-            },
-        )
-        col.addView(prefsPanel)
-
-        val (updatesHeader, _) = sectionHeader("App Updates", "v${BuildConfig.VERSION_NAME}")
-        col.addView(updatesHeader)
-        col.addView(buildUpdatesPanel())
-
-        val (diagHeader, _) = sectionHeader("Storage & Diagnostics", "150 MB cap")
-        col.addView(diagHeader)
-
-        val diagPanel = panelContainer(paddingDp = 0)
-        val diagToggleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            minimumHeight = dp(48)
-            isClickable = true
-            isFocusable = true
-        }
-        val diagTitle = TextView(this).apply {
-            text = "Cache & Diagnostics"
-            includeFontPadding = false
-            setTextColor(Palette.TEXT)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        diagnosticsChevron = ImageView(this).apply {
-            setImageResource(R.drawable.ic_chevron_down)
-            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16))
-        }
-        diagToggleRow.addView(diagTitle)
-        diagToggleRow.addView(diagnosticsChevron)
-        diagPanel.addView(diagToggleRow)
-
-        diagnosticsBody = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
-        val diagDivider = hairlineDivider(insetDp = 14).apply {
-            visibility = View.GONE
-        }
-        diagPanel.addView(diagDivider)
-
-        val (hitTile, hitVal) = metricTile("Cache hit rate")
-        val (transferTile, transferVal) = metricTile("Session data")
-        val (savedTile, savedVal) = metricTile("304 saved")
-        val (diskTile, diskVal) = metricTile("Disk cache")
-        metricHitRate = hitVal
-        metricTransfer = transferVal
-        metricSaved304 = savedVal
-        metricDiskCache = diskVal
-
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(hitTile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            })
-            addView(transferTile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-            addView(savedTile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            })
-            addView(diskTile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val refreshStatsBtn = secondaryButton("Refresh Stats") { updateStatsView() }
-        val clearCacheBtn = secondaryButton("Clear Cache", textColor = Palette.MUTED) {
-            images.clear()
-            client.clearCache()
-            stats.reset()
-            updateStatsView()
-            Toast.makeText(this, "Cache cleared", Toast.LENGTH_SHORT).show()
-        }
-        btnRow.addView(refreshStatsBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(8)
-        })
-        btnRow.addView(clearCacheBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-        diagnosticsBody.addView(row1)
-        diagnosticsBody.addView(row2)
-        diagnosticsBody.addView(btnRow)
-        diagPanel.addView(diagnosticsBody)
-        col.addView(diagPanel)
-
-        diagToggleRow.setOnClickListener {
-            diagnosticsExpanded = !diagnosticsExpanded
-            val vis = if (diagnosticsExpanded) View.VISIBLE else View.GONE
-            diagDivider.visibility = vis
-            diagnosticsBody.visibility = vis
-            diagnosticsChevron.animate().rotation(if (diagnosticsExpanded) 180f else 0f).setDuration(150L).start()
-            if (diagnosticsExpanded) {
-                updateStatsView()
-            }
-        }
-
-        scroll.addView(col)
-        root.addView(scroll)
-        return root
+        return settingsPanel.root
     }
 
     private fun buildBottomBar(): View {
@@ -1262,22 +1164,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyStorageModeUi() {
-        val remote = settings.useRemoteServer
-        settingsLocalHint.visibility = if (remote) View.GONE else View.VISIBLE
-        settingsRemoteFields.visibility = if (remote) View.VISIBLE else View.GONE
         librarySyncBtn.visibility = if (client.isStandalone) View.GONE else View.VISIBLE
-        settingsServerMeta.text = if (client.isStandalone) {
-            "On this phone"
-        } else {
-            hostOf(client.baseUrl()).ifBlank { "Not connected" }
-        }
         updateConnectivityUi()
+        refreshSettingsSnapshot()
     }
 
     private fun showMainScreen() {
         mainView.visibility = View.VISIBLE
-        settingsServerInput.setText(settings.serverUrl)
-        settingsFallbackInput.setText(settings.secondaryServerUrl)
         applyStorageModeUi()
 
         val initialLib = client.readCachedLibrary()
@@ -1321,6 +1214,7 @@ class MainActivity : AppCompatActivity() {
                             currentFilter = LibraryFilter.All
                             applyLibrary(library)
                         }
+                        currentTab == Tab.SETTINGS && settingsPanel.navigateBack() -> Unit
                         currentTab != Tab.LIBRARY -> selectTab(Tab.LIBRARY)
                         else -> {
                             isEnabled = false
@@ -1334,13 +1228,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun onTabTapped(tab: Tab) {
         if (tab == currentTab) {
-            val target = when (tab) {
-                Tab.LIBRARY -> libraryGrid
-                Tab.EXPLORE -> exploreGrid
-                Tab.SEARCH -> searchGrid
-                Tab.SETTINGS -> null
+            when (tab) {
+                Tab.LIBRARY -> libraryGrid.smoothScrollToPosition(0)
+                Tab.EXPLORE -> exploreGrid.smoothScrollToPosition(0)
+                Tab.SEARCH -> searchGrid.smoothScrollToPosition(0)
+                Tab.SETTINGS -> settingsPanel.scrollToTop()
             }
-            target?.smoothScrollToPosition(0)
             return
         }
         selectTab(tab)
@@ -1631,7 +1524,7 @@ class MainActivity : AppCompatActivity() {
             serverReachable = healthy
             updateConnectivityUi()
             if (healthy) {
-                settingsServerMeta.text = hostOf(client.baseUrl())
+                refreshSettingsSnapshot()
                 if (refreshIfBack) {
                     refreshLibrary(force = false)
                 }
@@ -1653,8 +1546,8 @@ class MainActivity : AppCompatActivity() {
         if (client.isStandalone) {
             offlineBanner.visibility = if (networkOnline) View.GONE else View.VISIBLE
             offlineBannerText.text = "Offline · Local library available"
-            settingsConnLabel.text = "On-device"
             applyEdgeInsets()
+            refreshSettingsSnapshot()
             return
         }
         val online = networkOnline && serverReachable
@@ -1665,7 +1558,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Server unreachable · Showing cached data"
         }
-        settingsConnLabel.text = if (online) "Connected" else "Offline"
+        refreshSettingsSnapshot()
     }
 
     private fun attemptConnect(rawUrl: String) {
@@ -1674,7 +1567,7 @@ class MainActivity : AppCompatActivity() {
             showConnectStatus("Enter a valid server URL")
             return
         }
-        hideKeyboard(settingsServerInput)
+        currentFocus?.let { hideKeyboard(it) }
         showConnectStatus("Checking server...")
 
         scope.launch {
@@ -1694,8 +1587,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showConnectStatus(message: String) {
-        settingsStatusText.visibility = View.VISIBLE
-        settingsStatusText.text = message
+        settingsStatusLine = message
+        refreshSettingsSnapshot()
     }
 
     private fun refreshLibrary(force: Boolean) {
@@ -2098,163 +1991,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildUpdatesPanel(): LinearLayout {
-        val panel = panelContainer(paddingDp = 0)
-
-        val channelWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-        }
-        val channelLabel = TextView(this).apply {
-            text = "Channel"
-            includeFontPadding = false
-            setTextColor(Palette.TEXT)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(0, 0, 0, dp(8))
-        }
-        val initialChannelIndex = if (settings.updateChannel == "nightly") 1 else 0
-        val (channelSegment, _) = segmentedControl(listOf("Stable", "Nightly"), initialChannelIndex) { index ->
-            val next = if (index == 1) "nightly" else "stable"
-            if (settings.updateChannel != next) {
-                settings.updateChannel = next
-                updateBannerDismissed = false
-                checkForUpdates(force = true, showToast = false)
-            }
-        }
-        channelWrap.addView(channelLabel)
-        channelWrap.addView(
-            channelSegment,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
-        )
-        panel.addView(channelWrap)
-        panel.addView(hairlineDivider(insetDp = 14))
-
-        panel.addView(
-            toggleRow(
-                "Auto-check on startup",
-                "Check for new releases when Pinit opens",
-                settings.autoCheckUpdates,
-            ) { enabled ->
-                settings.autoCheckUpdates = enabled
-            },
-        )
-        panel.addView(hairlineDivider(insetDp = 14))
-
-        val statusBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-        }
-        updateStatusText = TextView(this).apply {
-            text = "Up to date"
-            includeFontPadding = false
-            setTextColor(Palette.TEXT)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
-        updateNotesText = TextView(this).apply {
-            includeFontPadding = false
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 3
-            visibility = View.GONE
-            setPadding(0, dp(4), 0, 0)
-        }
-        updateProgressTrack = FrameLayout(this).apply {
-            background = surfaceDrawable(Palette.RAISED, 999)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(4),
-            ).apply {
-                topMargin = dp(10)
-            }
-        }
-        updateProgressFill = View(this).apply {
-            background = surfaceDrawable(Palette.INK, 999)
-            layoutParams = FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT)
-        }
-        updateProgressTrack.addView(updateProgressFill)
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, 0)
-        }
-        updateCheckBtn = secondaryButton("Check for updates") {
-            checkForUpdates(force = true, showToast = true)
-        }
-        updateInstallBtn = primaryButton("Download & Install") {
-            startApkUpdateDownload()
-        }.apply {
-            visibility = View.GONE
-        }
-        actionRow.addView(
-            updateCheckBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        actionRow.addView(
-            updateInstallBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(8)
-            },
-        )
-
-        githubTokenBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = if (settings.githubToken.isNotBlank()) View.VISIBLE else View.GONE
-            setPadding(0, dp(10), 0, 0)
-        }
-        val tokenLabel = TextView(this).apply {
-            text = "GitHub token (optional, private repo)"
-            includeFontPadding = false
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(2), 0, dp(2), dp(6))
-        }
-        val tokenRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        githubTokenInput = EditText(this).apply {
-            hint = "github_pat_..."
-            styleField(this)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-            setText(settings.githubToken)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
-        }
-        val saveTokenBtn = secondaryButton("Save") {
-            settings.githubToken = githubTokenInput.text.toString()
-            hideKeyboard(githubTokenInput)
-            checkForUpdates(force = true, showToast = true)
-        }
-        tokenRow.addView(githubTokenInput)
-        tokenRow.addView(saveTokenBtn)
-        githubTokenBox.addView(tokenLabel)
-        githubTokenBox.addView(tokenRow)
-
-        statusBox.addView(updateStatusText)
-        statusBox.addView(updateNotesText)
-        statusBox.addView(updateProgressTrack)
-        statusBox.addView(actionRow)
-        statusBox.addView(githubTokenBox)
-        panel.addView(statusBox)
-        return panel
-    }
-
     private fun checkForUpdates(force: Boolean, showToast: Boolean) {
         if (updateCheckRunning) return
         if (!client.isStandalone && settings.serverUrl.isBlank()) return
         updateCheckRunning = true
-        updateCheckBtn.isEnabled = false
-        updateStatusText.text = "Checking for updates..."
+        refreshSettingsSnapshot()
         val channel = settings.updateChannel
         scope.launch {
             updater.check(channel, force).onSuccess { status ->
                 updateCheckRunning = false
-                updateCheckBtn.isEnabled = true
                 latestUpdateStatus = status
                 renderUpdateState(status)
                 if (showToast) {
@@ -2268,10 +2013,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }.onFailure { err ->
                 updateCheckRunning = false
-                updateCheckBtn.isEnabled = true
-                updateStatusText.text = err.message ?: "Update check failed"
-                updateNotesText.visibility = View.GONE
-                updateInstallBtn.visibility = View.GONE
+                AppLog.warn("Updater", "Update check failed: ${err.message}")
+                latestUpdateStatus = UpdateStatus(
+                    channel = channel,
+                    latest = null,
+                    androidUpdateAvailable = false,
+                    checkedAt = System.currentTimeMillis(),
+                    error = err.message ?: "Update check failed",
+                )
+                refreshSettingsSnapshot()
                 if (showToast) {
                     Toast.makeText(this@MainActivity, err.message ?: "Update check failed", Toast.LENGTH_SHORT).show()
                 }
@@ -2283,8 +2033,6 @@ class MainActivity : AppCompatActivity() {
         val latest = status.latest
         val installable = status.androidUpdateAvailable && latest != null && latest.hasApk
         if (status.error != null) {
-            updateStatusText.text = status.error
-            updateNotesText.visibility = View.GONE
             val maybePrivate = client.isStandalone && (
                 status.error.contains("404", ignoreCase = true) ||
                     status.error.contains("401", ignoreCase = true) ||
@@ -2292,87 +2040,62 @@ class MainActivity : AppCompatActivity() {
                     status.error.contains("private", ignoreCase = true)
                 )
             if (maybePrivate) {
-                githubTokenBox.visibility = View.VISIBLE
+                showGithubTokenField = true
             }
-        } else if (installable && latest != null) {
-            val sizeLabel = if (latest.apkSize > 0L) " · ${formatBytes(latest.apkSize)}" else ""
-            updateStatusText.text = "Update available: ${latest.version}$sizeLabel"
-            if (latest.notes.isNotBlank()) {
-                updateNotesText.visibility = View.VISIBLE
-                updateNotesText.text = latest.notes
-            } else {
-                updateNotesText.visibility = View.GONE
-            }
-        } else {
-            val label = latest?.version?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-            updateStatusText.text = "Up to date$label"
-            updateNotesText.visibility = View.GONE
         }
-
-        updateInstallBtn.visibility = if (installable) View.VISIBLE else View.GONE
         val showBanner = installable && !updateBannerDismissed
         updateBanner.visibility = if (showBanner) View.VISIBLE else View.GONE
         if (showBanner && latest != null) {
             updateBannerText.text = "Update ${latest.version} available"
         }
         applyEdgeInsets()
+        refreshSettingsSnapshot()
     }
 
     private fun startApkUpdateDownload() {
         if (updateDownloadRunning) return
         val status = latestUpdateStatus
         val channel = status?.channel ?: settings.updateChannel
+        val expectedSha256 = status?.latest?.apkSha256.orEmpty()
         updateDownloadRunning = true
-        updateCheckBtn.isEnabled = false
-        updateInstallBtn.isEnabled = false
+        updateDownloadedBytes = 0L
+        updateTotalBytes = status?.latest?.apkSize ?: 0L
+        downloadedApkFile = null
         updateBannerInstallBtn.isEnabled = false
-        updateProgressTrack.visibility = View.VISIBLE
-        setDownloadProgress(0L, status?.latest?.apkSize ?: 0L)
-        updateStatusText.text = "Downloading update..."
         updateBannerText.text = "Downloading update..."
+        refreshSettingsSnapshot()
 
         scope.launch {
-            updater.download(channel) { downloaded, total ->
+            updater.download(channel, expectedSha256) { downloaded, total ->
                 val resolvedTotal = if (total > 0L) total else (status?.latest?.apkSize ?: 0L)
                 runOnUiThread {
                     setDownloadProgress(downloaded, resolvedTotal)
                 }
             }.onSuccess { apkFile ->
                 updateDownloadRunning = false
-                updateCheckBtn.isEnabled = true
-                updateInstallBtn.isEnabled = true
+                downloadedApkFile = apkFile
                 updateBannerInstallBtn.isEnabled = true
-                updateProgressTrack.visibility = View.GONE
-                updateStatusText.text = "Download complete"
+                refreshSettingsSnapshot()
                 promptOrLaunchApkInstall(apkFile)
             }.onFailure { err ->
                 updateDownloadRunning = false
-                updateCheckBtn.isEnabled = true
-                updateInstallBtn.isEnabled = true
+                downloadedApkFile = null
                 updateBannerInstallBtn.isEnabled = true
-                updateProgressTrack.visibility = View.GONE
                 val msg = err.message ?: "Download failed"
-                updateStatusText.text = msg
+                AppLog.warn("Updater", "APK download failed: $msg")
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                latestUpdateStatus?.let { renderUpdateState(it) }
+                latestUpdateStatus?.let { renderUpdateState(it) } ?: refreshSettingsSnapshot()
             }
         }
     }
 
     private fun setDownloadProgress(downloaded: Long, total: Long) {
+        updateDownloadedBytes = downloaded
+        updateTotalBytes = total
         val fraction = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0.15f
         val percent = (fraction * 100f).toInt()
-        val label = if (total > 0L) "Downloading... $percent%" else "Downloading ${formatBytes(downloaded)}..."
-        updateStatusText.text = label
-        updateBannerText.text = label
-        updateProgressTrack.post {
-            val trackWidth = updateProgressTrack.width
-            if (trackWidth > 0) {
-                val lp = updateProgressFill.layoutParams
-                lp.width = (trackWidth * fraction).toInt().coerceAtLeast(dp(6))
-                updateProgressFill.layoutParams = lp
-            }
-        }
+        updateBannerText.text = if (total > 0L) "Downloading... $percent%" else "Downloading ${formatBytes(downloaded)}..."
+        refreshSettingsSnapshot()
     }
 
     private fun promptOrLaunchApkInstall(apkFile: File) {
@@ -2397,27 +2120,198 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatsView() {
-        val snap = stats.snapshot()
-        metricHitRate.text = "${snap.hitRatePercent}%"
-        metricTransfer.text = formatBytes(snap.networkBytes)
-        metricSaved304.text = "${snap.notModifiedCount}"
-        metricDiskCache.text = formatBytes(images.diskBytes())
-        settingsServerMeta.text = if (client.isStandalone) {
-            "On this phone"
-        } else {
-            hostOf(client.baseUrl()).ifBlank { "Not connected" }
-        }
+        refreshSettingsSnapshot()
         logStats("settings_view")
     }
 
-    private fun hostOf(url: String): String =
-        runCatching { Uri.parse(url).let { listOfNotNull(it.host, it.port.takeIf { p -> p > 0 }).joinToString(":") } }
-            .getOrDefault("")
+    private fun refreshSettingsSnapshot() {
+        if (!::settingsPanel.isInitialized) return
+        settingsPanel.update(
+            SettingsSnapshot(
+                isStandalone = client.isStandalone,
+                serverReachable = serverReachable,
+                dataSaver = settings.dataSaver,
+                showTitles = settings.showTitles,
+                shakeToReport = settings.shakeToReport,
+                cacheBytes = images.diskBytes(),
+                savedPinCount = library.pins.size,
+                folderCount = library.folders.size,
+                canInstallUpdates = updater.canInstallPackages(),
+                updateChannel = settings.updateChannel,
+                autoCheckUpdates = settings.autoCheckUpdates,
+                updateStatus = latestUpdateStatus,
+                updateChecking = updateCheckRunning,
+                updateDownloading = updateDownloadRunning,
+                updateDownloadedBytes = updateDownloadedBytes,
+                updateTotalBytes = updateTotalBytes,
+                hasDownloadedApk = downloadedApkFile?.exists() == true,
+                showGithubTokenField = showGithubTokenField,
+                statusLine = settingsStatusLine,
+            ),
+        )
+    }
+
+    private fun syncShakeDetector() {
+        if (settings.shakeToReport) {
+            shakeDetector.start()
+        } else {
+            shakeDetector.stop()
+        }
+    }
+
+    private fun exportBackupToUri(uri: Uri) {
+        scope.launch {
+            val json = withContext(Dispatchers.Default) {
+                BackupCodec.encode(settings, library)
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Could not open file for writing")
+                }
+            }
+            result.onSuccess {
+                Toast.makeText(this@MainActivity, "Backup exported", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                AppLog.warn("Backup", "Export failed: ${err.message}")
+                Toast.makeText(this@MainActivity, err.message ?: "Export failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun importBackupFromUri(uri: Uri) {
+        scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("Could not read backup file")
+                }
+            }
+            val text = raw.getOrElse { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Could not read backup", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            val parsed = BackupCodec.decode(text).getOrElse { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Invalid backup file", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            settings.applyImportedPreferences(parsed.settings)
+            syncShakeDetector()
+            libraryAdapter.notifyDataSetChanged()
+            exploreAdapter.notifyDataSetChanged()
+            searchAdapter.notifyDataSetChanged()
+            client.importLocalBackup(parsed.folders, parsed.pins).onSuccess { count ->
+                refreshLibrary(force = true)
+                refreshSettingsSnapshot()
+                Toast.makeText(this@MainActivity, "Imported $count pins", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                AppLog.warn("Backup", "Import failed: ${err.message}")
+                Toast.makeText(this@MainActivity, err.message ?: "Import failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun exportDiagnosticsFile() {
+        val reportsDir = File(cacheDir, "reports").apply { mkdirs() }
+        val file = File(reportsDir, "pinit-diagnostics.txt")
+        runCatching {
+            file.writeText(AppLog.buildDiagnosticsSummary(this), Charsets.UTF_8)
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Pinit diagnostics")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Export diagnostics"))
+        }.onFailure { err ->
+            Toast.makeText(this, err.message ?: "Could not export diagnostics", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun maybeShowCrashRecovery() {
+        val crashSummary = CrashGuard.peekPendingCrash() ?: return
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setCanceledOnTouchOutside(false)
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = surfaceDrawable(Palette.SURFACE, Radii.CARD, Palette.BORDER)
+            elevation = dpF(8f)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = ViewGroup.LayoutParams(dp(340), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val titleView = TextView(this).apply {
+            text = "Pinit closed unexpectedly"
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val messageView = TextView(this).apply {
+            text = "You can copy diagnostic details to report the issue, reset the local cache, or continue normally."
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(6), 0, dp(14))
+        }
+        val copyBtn = secondaryButton("Copy diagnostics") {
+            val full = AppLog.buildDiagnosticsSummary(this, listOf("Previous crash:", crashSummary))
+            copySensitiveText(this, "Pinit crash diagnostics", full, sensitive = true)
+            Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+        }
+        val resetBtn = secondaryButton("Reset local cache") {
+            images.clear()
+            client.clearCache()
+            CrashGuard.clearPendingCrash()
+            refreshSettingsSnapshot()
+            dialog.dismiss()
+            Toast.makeText(this, "Local cache cleared", Toast.LENGTH_SHORT).show()
+        }
+        val continueBtn = primaryButton("Continue") {
+            CrashGuard.clearPendingCrash()
+            dialog.dismiss()
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                copyBtn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                },
+            )
+            addView(
+                resetBtn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                },
+            )
+            addView(
+                continueBtn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+        }
+
+        panel.addView(titleView)
+        panel.addView(messageView)
+        panel.addView(actions)
+
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            applyEdgeToEdge()
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.4f)
+        }
+        dialog.show()
+    }
 
     private fun logStats(tag: String) {
         val snap = stats.snapshot()
-        Log.i(
-            "PinitStats",
+        AppLog.info(
+            "Stats",
             "event=$tag bytes=${snap.networkBytes} hits=${snap.cacheHits} fetches=${snap.networkFetches} notMod=${snap.notModifiedCount} hitRate=${snap.hitRatePercent}% disk=${images.diskBytes()}",
         )
     }

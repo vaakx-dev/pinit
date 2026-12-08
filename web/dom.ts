@@ -125,14 +125,17 @@ function confirmDialog({
   danger = false,
 }: ConfirmOptions): Promise<boolean> {
   return new Promise((resolve) => {
-    const { dialog, head } = modalDialog(title);
+    const dialog = el("dialog", { className: "confirm-dialog" });
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
     const cancel = el("button", { className: "button secondary", type: "button", textContent: "Cancel" });
     const confirm = el("button", {
-      className: danger ? "button danger" : "button primary",
+      className: "button primary",
       type: "button",
       textContent: confirmText,
     });
-    const buttons = el("div", { className: "dialog-buttons end" }, cancel, confirm);
+    const buttons = el("div", { className: "confirm-actions" }, cancel, confirm);
 
     let confirmed = false;
     cancel.addEventListener("click", () => dialog.close());
@@ -145,8 +148,8 @@ function confirmDialog({
       resolve(confirmed);
     });
 
-    dialog.append(head);
-    if (message) dialog.append(el("p", { className: "dialog-note", textContent: message }));
+    dialog.append(el("h2", { className: "confirm-title", textContent: title }));
+    if (message) dialog.append(el("p", { className: "confirm-body", textContent: message }));
     dialog.append(buttons);
     document.body.append(dialog);
     dialog.showModal();

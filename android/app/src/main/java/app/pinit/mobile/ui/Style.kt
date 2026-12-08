@@ -19,7 +19,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.Interpolator
+import android.view.animation.PathInterpolator
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -62,6 +63,9 @@ object Radii {
     const val CONTROL = 6
     const val CARD = 8
 }
+
+const val TRANSITION_MS = 150L
+val MODAL_EASE: Interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
 fun Context.dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 fun Context.dpF(value: Float): Float = value * resources.displayMetrics.density
@@ -139,31 +143,33 @@ fun Context.styleSearchInput(input: EditText) {
 }
 
 private fun Context.styleInputWith(input: EditText, fill: Int, idleBorder: Int) {
+    val vInset = dp(4)
     input.setTextColor(Palette.TEXT)
     input.setHintTextColor(Palette.MUTED)
-    input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+    input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
     input.includeFontPadding = false
     input.gravity = Gravity.CENTER_VERTICAL
-    input.background = surfaceDrawable(fill, Radii.CONTROL, idleBorder)
+    input.background = InsetDrawable(surfaceDrawable(fill, Radii.CONTROL, idleBorder), 0, vInset, 0, vInset)
     input.setPadding(dp(12), dp(10), dp(12), dp(10))
-    input.minHeight = dp(48)
+    input.minHeight = dp(44)
     input.setOnFocusChangeListener { _, hasFocus ->
         val border = if (hasFocus) Palette.INDICATOR else idleBorder
-        input.background = surfaceDrawable(fill, Radii.CONTROL, border)
+        input.background = InsetDrawable(surfaceDrawable(fill, Radii.CONTROL, border), 0, vInset, 0, vInset)
     }
 }
 
 fun Context.primaryButton(label: String, radiusDp: Int = Radii.CONTROL, onClick: () -> Unit): TextView =
     TextView(this).apply {
+        val vInset = dp(4)
         text = label
         gravity = Gravity.CENTER
         includeFontPadding = false
         setTextColor(Palette.ON_INK)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        background = interactiveDrawable(Palette.INK, radiusDp, Palette.INK_RIPPLE)
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        minHeight = dp(48)
+        background = InsetDrawable(interactiveDrawable(Palette.INK, radiusDp, Palette.INK_RIPPLE), 0, vInset, 0, vInset)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        minHeight = dp(44)
         isClickable = true
         isFocusable = true
         setOnClickListener { onClick() }
@@ -175,15 +181,22 @@ fun Context.secondaryButton(
     textColor: Int = Palette.TEXT,
     onClick: () -> Unit,
 ): TextView = TextView(this).apply {
+    val vInset = dp(4)
     text = label
     gravity = Gravity.CENTER
     includeFontPadding = false
     setTextColor(textColor)
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    background = interactiveDrawable(Palette.RAISED, radiusDp, Palette.MONO_RIPPLE, Palette.HAIRLINE)
-    setPadding(dp(14), dp(12), dp(14), dp(12))
-    minHeight = dp(48)
+    background = InsetDrawable(
+        interactiveDrawable(Palette.RAISED, radiusDp, Palette.MONO_RIPPLE, Palette.HAIRLINE),
+        0,
+        vInset,
+        0,
+        vInset,
+    )
+    setPadding(dp(14), dp(10), dp(14), dp(10))
+    minHeight = dp(44)
     isClickable = true
     isFocusable = true
     setOnClickListener { onClick() }
@@ -382,17 +395,18 @@ fun Context.headerIconButton(
     tint: Int = Palette.TEXT,
     onClick: () -> Unit,
 ): ImageView = ImageView(this).apply {
+    val inset = dp(4)
     setImageResource(iconRes)
     setColorFilter(tint)
     contentDescription = contentDesc
     scaleType = ImageView.ScaleType.CENTER_INSIDE
-    background = interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
-    setPadding(dp(14), dp(14), dp(14), dp(14))
-    minimumWidth = dp(48)
-    minimumHeight = dp(48)
+    background = InsetDrawable(interactiveDrawable(Color.TRANSPARENT, Radii.INNER), inset, inset, inset, inset)
+    setPadding(dp(13), dp(13), dp(13), dp(13))
+    minimumWidth = dp(44)
+    minimumHeight = dp(44)
     isClickable = true
     isFocusable = true
-    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
     setOnClickListener { onClick() }
 }
 
@@ -401,12 +415,20 @@ fun Context.segmentedControl(
     initialIndex: Int = 0,
     onSelected: (Int) -> Unit,
 ): Pair<LinearLayout, (Int) -> Unit> {
+    val trackVInset = dp(5)
+    val segVInset = dp(7)
     val track = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        background = surfaceDrawable(Palette.RAISED, Radii.CONTROL, Palette.HAIRLINE)
-        setPadding(dp(2), dp(2), dp(2), dp(2))
-        minimumHeight = dp(48)
+        background = InsetDrawable(
+            surfaceDrawable(Palette.RAISED, Radii.CONTROL, Palette.HAIRLINE),
+            0,
+            trackVInset,
+            0,
+            trackVInset,
+        )
+        setPadding(dp(2), 0, dp(2), 0)
+        minimumHeight = dp(44)
     }
     val buttons = mutableListOf<TextView>()
     var active = initialIndex
@@ -417,11 +439,12 @@ fun Context.segmentedControl(
             val selected = i == active
             btn.setTextColor(if (selected) Palette.TEXT else Palette.MUTED)
             btn.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
-            btn.background = if (selected) {
+            val inner = if (selected) {
                 surfaceDrawable(Palette.SELECTED, Radii.INNER)
             } else {
                 interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
             }
+            btn.background = InsetDrawable(inner, 0, segVInset, 0, segVInset)
         }
     }
 
@@ -431,7 +454,7 @@ fun Context.segmentedControl(
             includeFontPadding = false
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             minHeight = dp(44)
             isClickable = true
             isFocusable = true
@@ -479,7 +502,7 @@ fun Context.showActionSheet(
     }
     val handle = View(this).apply {
         background = surfaceDrawable(Palette.BORDER, Radii.INNER)
-        layoutParams = LinearLayout.LayoutParams(dp(32), dp(3)).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(32), dp(4)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
             topMargin = dp(8)
             bottomMargin = dp(4)
@@ -542,18 +565,19 @@ fun Context.showActionSheet(
         insets
     }
 
+    sheet.elevation = dpF(8f)
     dialog.setContentView(sheet)
     dialog.window?.let { win ->
         win.applyEdgeToEdge()
         win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         win.setGravity(Gravity.BOTTOM)
         win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        win.setDimAmount(0.6f)
+        win.setDimAmount(0.4f)
     }
     dialog.show()
     ViewCompat.requestApplyInsets(sheet)
-    sheet.translationY = dpF(200f)
-    sheet.animate().translationY(0f).setDuration(180L).setInterpolator(DecelerateInterpolator()).start()
+    sheet.translationY = dpF(160f)
+    sheet.animate().translationY(0f).setDuration(TRANSITION_MS).setInterpolator(MODAL_EASE).start()
 }
 
 fun Context.showTextInputDialog(
@@ -631,56 +655,67 @@ fun Context.showConfirmDialog(
     title: String,
     message: String,
     confirmLabel: String,
+    onCancel: () -> Unit = {},
     onConfirm: () -> Unit,
 ) {
     val dialog = Dialog(this)
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+    dialog.setOnCancelListener { onCancel() }
 
-    val panel = panelContainer(paddingDp = 0).apply {
-        layoutParams = ViewGroup.LayoutParams(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT)
+    val widthPx = (resources.displayMetrics.widthPixels - dp(40)).coerceAtMost(dp(360))
+    val panel = panelContainer(paddingDp = 16).apply {
+        elevation = dpF(8f)
+        layoutParams = ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
-    val header = TextView(this).apply {
+    val heading = TextView(this).apply {
         text = title
         includeFontPadding = false
         setTextColor(Palette.TEXT)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-    }
-    panel.addView(header)
-    panel.addView(hairlineDivider())
-
-    val body = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(12), dp(14), dp(14))
     }
     val msg = TextView(this).apply {
         text = message
+        includeFontPadding = false
         setTextColor(Palette.MUTED)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setLineSpacing(dpF(2f), 1f)
+        setPadding(0, dp(6), 0, 0)
     }
-    body.addView(msg)
 
     val buttons = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        setPadding(0, dp(14), 0, 0)
+        gravity = Gravity.END
+        setPadding(0, dp(16), 0, 0)
     }
-    val cancelBtn = secondaryButton("Cancel", textColor = Palette.MUTED) { dialog.dismiss() }
+    val cancelBtn = secondaryButton("Cancel", textColor = Palette.MUTED) {
+        dialog.dismiss()
+        onCancel()
+    }
     val okBtn = primaryButton(confirmLabel) {
         dialog.dismiss()
         onConfirm()
     }
-    buttons.addView(cancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-        marginEnd = dp(8)
-    })
-    buttons.addView(okBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-    body.addView(buttons)
-    panel.addView(body)
+    buttons.addView(
+        cancelBtn,
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(8)
+        },
+    )
+    buttons.addView(
+        okBtn,
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+    )
+
+    panel.addView(heading)
+    panel.addView(msg)
+    panel.addView(buttons)
 
     dialog.setContentView(panel)
     dialog.window?.let { win ->
         win.applyEdgeToEdge()
         win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        win.setDimAmount(0.4f)
     }
     dialog.show()
 }

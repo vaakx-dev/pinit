@@ -26,6 +26,7 @@ import { pinFeed, pinGrid, type QuickSave } from "./pins.ts";
 import { openMove, openSave, removeFromFolder } from "./save.ts";
 import { showMine, showSearch } from "./search.ts";
 import { setSelectionActions, startSelecting, type SelectionAction } from "./selection.ts";
+import { rememberNonSettingsRoute, showSettings } from "./settings.ts";
 import { boardMenu, highlightActive, revealInSidebar, syncButton } from "./sidebar.ts";
 import {
   boardAllPins,
@@ -450,12 +451,17 @@ const views: Record<string, (arg: string) => void> = {
   board: showBoard,
   section: showSection,
   pin: showPin,
+  settings: showSettings,
 };
 
 function route() {
   view.token++;
   content().replaceChildren();
   const { type, arg } = currentRoute();
+  if (type !== "settings") {
+    document.body.classList.remove("in-settings");
+    rememberNonSettingsRoute(location.hash.slice(2) || "feed");
+  }
   if (type !== "folders" && type !== "folder") reorderingParent = undefined;
   (views[type] ?? showFeed)(arg);
   highlightActive();

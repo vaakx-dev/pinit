@@ -65,7 +65,8 @@ class PillSwitch(context: Context) : View(context) {
     private fun animateTo(target: Float) {
         animator?.cancel()
         animator = ValueAnimator.ofFloat(progress, target).apply {
-            duration = 150L
+            duration = TRANSITION_MS
+            interpolator = MODAL_EASE
             addUpdateListener {
                 progress = it.animatedValue as Float
                 invalidate()

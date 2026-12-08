@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#141414" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -38,7 +38,7 @@
       </nav>
       <div class="side-footer">
         <div class="account" id="account"></div>
-        <button class="button secondary footer-action" id="updates-button" type="button">Updates</button>
+        <a class="button secondary footer-action" id="settings-button" href="#/settings">Settings</a>
         <button class="button secondary footer-action" id="phone-button" type="button">Open on your phone</button>
       </div>
     </aside>
@@ -58,12 +58,14 @@
       <a href="#/boards" data-tab="boards">Pinterest</a>
     </nav>
 
+    <div class="crash-banner" id="crash-banner" role="alert" hidden></div>
     <div class="selection-bar" id="selection-bar" hidden></div>
-    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="toast-host" id="toast" aria-live="polite"></div>
     <dialog id="picker-dialog" class="small-dialog picker-sheet"></dialog>
     <dialog id="backup-dialog" class="small-dialog"></dialog>
     <dialog id="phone-dialog" class="small-dialog phone-dialog"></dialog>
-    <dialog id="updates-dialog" class="small-dialog updates-dialog"></dialog>
+    <dialog id="diagnostics-dialog" class="small-dialog diagnostics-dialog"></dialog>
+    <dialog id="palette-dialog" class="palette-dialog"></dialog>
     <dialog id="menu" class="menu"></dialog>
 
     <script type="module" src="./app.ts"></script>

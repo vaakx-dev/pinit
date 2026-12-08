@@ -238,4 +238,75 @@ describe("updater", () => {
     expect(s3SawAuthHeader).toBe(false);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(apkPayload);
   });
+
+  test("verifies apkSha256, sets X-Pinit-Apk-Sha256 header, and rejects mismatched bytes", async () => {
+    const dir = makeTempDir();
+    const apkPayload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9, 8, 7, 6]);
+    const validSha = new Bun.CryptoHasher("sha256").update(apkPayload).digest("hex");
+    let serveCorrupted = false;
+
+    const updater = createUpdater({
+      channelFile: path.join(dir, "update-channel.json"),
+      rootDir: dir,
+      resolveToken: async () => "ghp_test_sha",
+      fetchImpl: mockFetch(async (input) => {
+        const url = String(input);
+        if (url.includes("/releases?per_page=20")) return Response.json(SAMPLE_RELEASES);
+        if (url.endsWith("/assets/101")) {
+          return Response.json({ version: "1.3.0-nightly", versionCode: 130, commit: "abc1234", apkSha256: validSha });
+        }
+        if (url.endsWith("/assets/102")) {
+          const body = serveCorrupted ? new Uint8Array([0, 1, 2, 3]) : apkPayload;
+          return new Response(body, { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }),
+    });
+
+    const status = await updater.getStatus({ channel: "nightly" });
+    expect(status.latest?.apkSha256).toBe(validSha);
+
+    const okRes = await updater.streamApk("nightly");
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("X-Pinit-Apk-Sha256")).toBe(validSha);
+    expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(apkPayload);
+
+    serveCorrupted = true;
+    await expect(updater.streamApk("nightly")).rejects.toBeInstanceOf(HttpError);
+  });
+
+  test("backs off on GitHub 429/403 rate limits and quarantines corrupt channel file", async () => {
+    const dir = makeTempDir();
+    const channelFile = path.join(dir, "update-channel.json");
+    await Bun.write(channelFile, "{not valid json");
+
+    let calls = 0;
+    let clock = 1_700_000_000_000;
+    const updater = createUpdater({
+      channelFile,
+      rootDir: dir,
+      now: () => clock,
+      resolveToken: async () => null,
+      fetchImpl: mockFetch(async () => {
+        calls += 1;
+        return new Response("rate limited", {
+          status: 403,
+          headers: { "x-ratelimit-remaining": "0", "retry-after": "120" },
+        });
+      }),
+    });
+
+    expect(await updater.readChannel()).toBe("stable");
+    expect(await Bun.file(`${channelFile}.corrupt`).exists()).toBe(true);
+
+    const first = await updater.getStatus({ channel: "stable" });
+    expect(first.latest).toBeNull();
+    expect(first.error).toContain("rate limit");
+    expect(calls).toBe(1);
+
+    clock += 10_000;
+    const duringBackoff = await updater.getStatus({ channel: "stable", force: true });
+    expect(duringBackoff.error).toContain("rate limit");
+    expect(calls).toBe(1);
+  });
 });

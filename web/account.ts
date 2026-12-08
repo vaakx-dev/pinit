@@ -1,4 +1,4 @@
-import { ArrowUpCircle, CircleUser, LogIn, RefreshCw, Smartphone } from "lucide";
+import { CircleUser, LogIn, RefreshCw, Settings, Smartphone } from "lucide";
 import type { Me } from "../shared/types.ts";
 import { api } from "./api.ts";
 import { $, button, el, icon } from "./dom.ts";
@@ -7,7 +7,7 @@ import { openMenu, type MenuItem } from "./menu.ts";
 import { openPhoneDialog } from "./phone.ts";
 import { onThisPc, state } from "./state.ts";
 import { toastError } from "./toast.ts";
-import { hasAvailableUpdate, openUpdatesDialog } from "./updates.ts";
+import { hasAvailableUpdate } from "./updates.ts";
 
 const LOGIN_POLL_MS = 2000;
 const MAX_LOGIN_ERRORS = 5;
@@ -113,9 +113,11 @@ function mobileAccountMenu(): MenuItem[] {
     });
   }
   items.push({
-    label: hasAvailableUpdate() ? "Updates (available)" : "Updates",
-    icon: ArrowUpCircle,
-    run: () => openUpdatesDialog(),
+    label: hasAvailableUpdate() ? "Settings (update available)" : "Settings",
+    icon: Settings,
+    run: () => {
+      location.hash = "#/settings";
+    },
   });
   return items;
 }

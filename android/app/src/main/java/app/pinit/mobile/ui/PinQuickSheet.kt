@@ -14,7 +14,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
-import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -24,8 +23,7 @@ import androidx.core.view.WindowInsetsCompat
 import app.pinit.mobile.R
 import app.pinit.mobile.pin.Pin
 
-private const val SHEET_ANIMATION_MS = 180L
-private const val SHEET_SLIDE_DP = 240f
+private const val SHEET_SLIDE_DP = 160f
 private const val ROW_DIVIDER_INSET_DP = 14
 
 enum class PinQuickAction {
@@ -72,6 +70,7 @@ private fun Context.buildSheetContainer(
     val sheet = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = sheetCardDrawable()
+        elevation = dpF(8f)
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -122,7 +121,7 @@ private fun Context.sheetCardDrawable(): Drawable {
 
 private fun Context.buildHandle(): View = View(this).apply {
     background = surfaceDrawable(Palette.BORDER, Radii.INNER)
-    layoutParams = LinearLayout.LayoutParams(dp(32), dp(3)).apply {
+    layoutParams = LinearLayout.LayoutParams(dp(32), dp(4)).apply {
         gravity = Gravity.CENTER_HORIZONTAL
         topMargin = dp(8)
         bottomMargin = dp(4)
@@ -190,14 +189,14 @@ private fun configureSheetWindow(dialog: Dialog) {
     window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
     window.setGravity(Gravity.BOTTOM)
     window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-    window.setDimAmount(0.6f)
+    window.setDimAmount(0.4f)
 }
 
 private fun Context.animateSheetIn(sheet: View) {
     sheet.translationY = dpF(SHEET_SLIDE_DP)
     sheet.animate()
         .translationY(0f)
-        .setDuration(SHEET_ANIMATION_MS)
-        .setInterpolator(DecelerateInterpolator())
+        .setDuration(TRANSITION_MS)
+        .setInterpolator(MODAL_EASE)
         .start()
 }

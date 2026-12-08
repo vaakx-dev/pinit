@@ -338,4 +338,91 @@ describe("server API & static serving", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  test("exports versioned backup, imports with BOM and legacy format, rejects unknown/newer formats, and preserves local overrides", async () => {
+    const channelFile = path.join(tempDir, "update-channel.json");
+    await Bun.write(channelFile, JSON.stringify({ channel: "nightly" }));
+
+    const exportedRes = await fetch(`${baseUrl}/api/backup/export`);
+    expect(exportedRes.status).toBe(200);
+    expect(exportedRes.headers.get("Content-Disposition")).toContain("pinit-backup-");
+    const envelope = (await exportedRes.json()) as { app: string; format: number; exportedAt: string; data: Library };
+    expect(envelope.app).toBe("pinit");
+    expect(envelope.format).toBe(1);
+    expect(typeof envelope.exportedAt).toBe("string");
+
+    const bomPayload = `\uFEFF${JSON.stringify({
+      app: "pinit",
+      format: 1,
+      exportedAt: new Date().toISOString(),
+      data: {
+        folders: [{ id: "imp-folder-1", name: "Restored", parentId: null }],
+        pins: {
+          "imp-pin-1": { ...samplePin(99), id: "imp-pin-1", folderIds: ["imp-folder-1"], savedAt: Date.now() },
+        },
+        folderPins: { "imp-folder-1": ["imp-pin-1"] },
+      },
+    })}`;
+    const importBom = await fetch(`${baseUrl}/api/backup/import`, { method: "POST", body: bomPayload });
+    expect(importBom.status).toBe(200);
+    expect(await importBom.json()).toEqual({ ok: true, folders: 1, pins: 1 });
+
+    const legacyPayload = JSON.stringify({
+      folders: [{ id: "legacy-folder-1", name: "Legacy", parentId: null }],
+      pins: { "legacy-pin-1": { ...samplePin(100), id: "legacy-pin-1" } },
+      folderPins: { "legacy-folder-1": ["legacy-pin-1"] },
+    });
+    const importLegacy = await fetch(`${baseUrl}/api/backup/import`, { method: "POST", body: legacyPayload });
+    expect(importLegacy.status).toBe(200);
+
+    const newerFormat = await fetch(`${baseUrl}/api/backup/import`, {
+      method: "POST",
+      body: JSON.stringify({ app: "pinit", format: 2, data: { folders: [], pins: {} } }),
+    });
+    expect(newerFormat.status).toBe(400);
+    expect(((await newerFormat.json()) as { error: string }).error.toLowerCase()).toContain("upgrade");
+
+    const wrongApp = await fetch(`${baseUrl}/api/backup/import`, {
+      method: "POST",
+      body: JSON.stringify({ app: "other-app", format: 1, data: { folders: [], pins: {} } }),
+    });
+    expect(wrongApp.status).toBe(400);
+
+    expect(await Bun.file(channelFile).json()).toEqual({ channel: "nightly" });
+  });
+
+  test("GET /api/diagnostics returns redacted runtime info and rotating logger rotates at size limit", async () => {
+    const diagModule = await import("./diagnostics.ts");
+    const logPath = path.join(tempDir, "logs", "rotate-test.log");
+    const logger = diagModule.createRotatingLogger({ logFile: logPath, maxBytes: 120, ringCapacity: 5 });
+
+    await logger.error(
+      `Failed at ${os.homedir()}\\secret.txt with Bearer superSecretToken123 ghp_abcdefghijklmnop123456 Cookie: _pinterest_sess=xyz999`,
+    );
+    await logger.info("Second line to trigger log rotation past 120 bytes threshold");
+    await logger.flush();
+
+    const lines = logger.recent();
+    expect(lines[0]).not.toContain("superSecretToken123");
+    expect(lines[0]).not.toContain("ghp_abcdefghijklmnop123456");
+    expect(lines[0]).not.toContain("xyz999");
+    expect(lines[0]).toContain("<HOME>");
+    expect(await Bun.file(`${logPath}.1`).exists()).toBe(true);
+
+    const res = await fetch(`${baseUrl}/api/diagnostics`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const report = (await res.json()) as {
+      app: string;
+      version: string;
+      commit: string;
+      platform: string;
+      bunVersion: string;
+      uptimeSec: number;
+      recentLogs: string[];
+    };
+    expect(report.app).toBe("pinit");
+    expect(report.bunVersion).toBe(Bun.version);
+    expect(Array.isArray(report.recentLogs)).toBe(true);
+  });
 });

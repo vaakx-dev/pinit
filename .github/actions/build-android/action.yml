@@ -85,6 +85,7 @@ runs:
         OUTPUT_DIR: ${{ inputs.output-dir }}
       run: |
         PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        APK_SHA256=$(sha256sum "$OUTPUT_DIR/pinit-android.apk" | awk '{print $1}')
         jq -n \
           --arg channel "$CHANNEL" \
           --arg version "$VERSION_NAME" \
@@ -93,6 +94,7 @@ runs:
           --arg publishedAt "$PUBLISHED_AT" \
           --arg notes "$NOTES" \
           --arg apkAsset "pinit-android.apk" \
+          --arg apkSha256 "$APK_SHA256" \
           '{
             channel: $channel,
             version: $version,
@@ -100,5 +102,6 @@ runs:
             commit: $commit,
             publishedAt: $publishedAt,
             notes: $notes,
-            apkAsset: $apkAsset
+            apkAsset: $apkAsset,
+            apkSha256: $apkSha256
           }' > "$OUTPUT_DIR/update-manifest.json"
