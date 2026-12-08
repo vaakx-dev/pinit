@@ -29,6 +29,7 @@ import kotlin.coroutines.resume
 private const val MAX_DISK_BYTES = 150L * 1024L * 1024L
 private const val DISK_TRIM_TARGET_BYTES = 120L * 1024L * 1024L
 private const val TRIM_CHECK_INTERVAL = 32
+private const val FADE_IN_MS = 150L
 
 class ImageStore(
     context: Context,
@@ -49,13 +50,25 @@ class ImageStore(
 
     fun cancel(view: ImageView) {
         (view.getTag(R.id.tag_image_job) as? Job)?.cancel()
+        view.animate().cancel()
+        view.alpha = 1f
         view.setTag(R.id.tag_image_job, null)
         view.setTag(R.id.tag_image_key, null)
     }
 
-    fun load(view: ImageView, url: String, targetWidth: Int, placeholderColor: Int) {
+    fun load(
+        view: ImageView,
+        url: String,
+        targetWidth: Int,
+        placeholderColor: Int,
+        onLoaded: (() -> Unit)? = null,
+        onError: (() -> Unit)? = null,
+    ) {
         val key = "$url@$targetWidth"
-        if (view.getTag(R.id.tag_image_key) == key && view.drawable != null) return
+        if (view.getTag(R.id.tag_image_key) == key && view.drawable != null) {
+            onLoaded?.invoke()
+            return
+        }
 
         cancel(view)
         view.setTag(R.id.tag_image_key, key)
@@ -64,7 +77,9 @@ class ImageStore(
         if (memHit != null && !memHit.isRecycled) {
             stats.recordCacheHit()
             view.setBackgroundColor(0)
+            view.alpha = 1f
             view.setImageBitmap(memHit)
+            onLoaded?.invoke()
             return
         }
 
@@ -77,7 +92,108 @@ class ImageStore(
             if (bitmap != null) {
                 memoryCache.put(key, bitmap)
                 view.setBackgroundColor(0)
+                view.alpha = 0f
                 view.setImageBitmap(bitmap)
+                view.animate().alpha(1f).setDuration(FADE_IN_MS).start()
+                onLoaded?.invoke()
+            } else {
+                onError?.invoke()
+            }
+        }
+        view.setTag(R.id.tag_image_job, job)
+    }
+
+    fun findInMemory(url: String): Bitmap? {
+        val prefix = "$url@"
+        val snapshot = memoryCache.snapshot()
+        for ((key, bitmap) in snapshot) {
+            if (key.startsWith(prefix) && !bitmap.isRecycled) {
+                return bitmap
+            }
+        }
+        return null
+    }
+
+    suspend fun fetchBitmap(url: String, targetWidth: Int = 0): Bitmap? {
+        val key = "$url@$targetWidth"
+        val memHit = memoryCache.get(key)
+        if (memHit != null && !memHit.isRecycled) {
+            stats.recordCacheHit()
+            return memHit
+        }
+        val decoded = withContext(Dispatchers.IO) { fetchAndDecode(url, targetWidth) }
+        if (decoded != null) {
+            memoryCache.put(key, decoded)
+        }
+        return decoded
+    }
+
+    fun loadProgressive(
+        view: ImageView,
+        thumbUrl: String,
+        fullUrl: String,
+        targetWidth: Int,
+        placeholderColor: Int,
+        onFullLoaded: ((Bitmap) -> Unit)? = null,
+        onError: (() -> Unit)? = null,
+    ) {
+        val key = "$fullUrl@$targetWidth"
+        if (view.getTag(R.id.tag_image_key) == key && view.drawable != null) {
+            memoryCache.get(key)?.takeIf { !it.isRecycled }?.let { onFullLoaded?.invoke(it) }
+            return
+        }
+
+        cancel(view)
+        view.setTag(R.id.tag_image_key, key)
+
+        val fullHit = memoryCache.get(key)
+        if (fullHit != null && !fullHit.isRecycled) {
+            stats.recordCacheHit()
+            view.setBackgroundColor(0)
+            view.alpha = 1f
+            view.setImageBitmap(fullHit)
+            onFullLoaded?.invoke(fullHit)
+            return
+        }
+
+        val thumbHit = findInMemory(thumbUrl)
+        val hasThumb = thumbHit != null
+        if (thumbHit != null) {
+            view.setBackgroundColor(0)
+            view.alpha = 1f
+            view.setImageBitmap(thumbHit)
+        } else {
+            view.setImageDrawable(null)
+            view.setBackgroundColor(placeholderColor)
+        }
+
+        val job = scope.launch {
+            var showedThumb = hasThumb
+            if (!showedThumb && thumbUrl != fullUrl) {
+                val diskThumb = withContext(Dispatchers.IO) { decodeDiskOnly(thumbUrl, targetWidth / 2) }
+                if (isActive && view.getTag(R.id.tag_image_key) == key && diskThumb != null) {
+                    showedThumb = true
+                    view.setBackgroundColor(0)
+                    view.alpha = 1f
+                    view.setImageBitmap(diskThumb)
+                }
+            }
+            val bitmap = withContext(Dispatchers.IO) { fetchAndDecode(fullUrl, targetWidth) }
+            if (!isActive || view.getTag(R.id.tag_image_key) != key) return@launch
+            if (bitmap != null) {
+                memoryCache.put(key, bitmap)
+                view.setBackgroundColor(0)
+                if (showedThumb) {
+                    view.alpha = 1f
+                    view.setImageBitmap(bitmap)
+                } else {
+                    view.alpha = 0f
+                    view.setImageBitmap(bitmap)
+                    view.animate().alpha(1f).setDuration(FADE_IN_MS).start()
+                }
+                onFullLoaded?.invoke(bitmap)
+            } else if (!showedThumb) {
+                onError?.invoke()
             }
         }
         view.setTag(R.id.tag_image_job, job)
@@ -92,6 +208,12 @@ class ImageStore(
 
     fun close() {
         scope.cancel()
+    }
+
+    private fun decodeDiskOnly(url: String, targetWidth: Int): Bitmap? {
+        val diskFile = File(diskDir, sha256(url))
+        if (!diskFile.exists() || diskFile.length() <= 0L) return null
+        return decodeSampled(diskFile, targetWidth)
     }
 
     private suspend fun fetchAndDecode(url: String, targetWidth: Int): Bitmap? {
@@ -171,7 +293,7 @@ class ImageStore(
         val sample = calculateSampleSize(bounds.outWidth, targetWidth)
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
     }

@@ -1,14 +1,18 @@
 package app.pinit.mobile.settings
 
 import android.content.Context
+import org.json.JSONArray
 
 private const val PREFS_NAME = "pinit_settings"
 private const val KEY_SERVER_URL = "server_url"
+private const val KEY_SECONDARY_SERVER_URL = "secondary_server_url"
 private const val KEY_LIBRARY_ETAG = "library_etag"
 private const val KEY_SYNC_ETAG = "sync_etag"
 private const val KEY_LAST_SYNCED_AT = "last_synced_at"
 private const val KEY_DATA_SAVER = "data_saver"
 private const val KEY_SHOW_TITLES = "show_titles"
+private const val KEY_RECENT_SEARCHES = "recent_searches"
+private const val MAX_RECENT_SEARCHES = 10
 
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -17,6 +21,12 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_SERVER_URL, "") ?: ""
         set(value) {
             prefs.edit().putString(KEY_SERVER_URL, normalizeServerUrl(value)).apply()
+        }
+
+    var secondaryServerUrl: String
+        get() = prefs.getString(KEY_SECONDARY_SERVER_URL, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_SECONDARY_SERVER_URL, normalizeServerUrl(value)).apply()
         }
 
     var libraryEtag: String?
@@ -49,12 +59,57 @@ class SettingsStore(context: Context) {
             prefs.edit().putBoolean(KEY_SHOW_TITLES, value).apply()
         }
 
+    val recentSearches: List<String>
+        get() = readRecentSearches()
+
+    fun addRecentSearch(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        val updated = buildList(MAX_RECENT_SEARCHES) {
+            add(clean)
+            for (existing in readRecentSearches()) {
+                if (size >= MAX_RECENT_SEARCHES) break
+                if (!existing.equals(clean, ignoreCase = true)) add(existing)
+            }
+        }
+        writeRecentSearches(updated)
+    }
+
+    fun removeRecentSearch(query: String) {
+        val clean = query.trim()
+        val updated = readRecentSearches().filterNot { it.equals(clean, ignoreCase = true) }
+        writeRecentSearches(updated)
+    }
+
+    fun clearRecentSearches() {
+        prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
+    }
+
     fun clearSyncState() {
         prefs.edit()
             .remove(KEY_LIBRARY_ETAG)
             .remove(KEY_SYNC_ETAG)
             .remove(KEY_LAST_SYNCED_AT)
             .apply()
+    }
+
+    private fun readRecentSearches(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_SEARCHES, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            buildList(array.length()) {
+                for (i in 0 until array.length()) {
+                    val item = array.optString(i, "").trim()
+                    if (item.isNotEmpty()) add(item)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writeRecentSearches(queries: List<String>) {
+        val array = JSONArray()
+        for (query in queries) array.put(query)
+        prefs.edit().putString(KEY_RECENT_SEARCHES, array.toString()).apply()
     }
 }
 
