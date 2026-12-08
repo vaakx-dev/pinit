@@ -16,7 +16,7 @@ const RELEASE_CLICK_MS = 400;
 const DISMISS_DISTANCE_PX = 80;
 const DISMISS_VELOCITY = 0.55;
 
-const sheetLayout = matchMedia("(max-width: 760px), (pointer: coarse)");
+const sheetLayout = matchMedia("(max-width: 768px), (pointer: coarse)");
 let ignoreClicksUntil = 0;
 
 function menuItem(item: MenuItem, dialog: HTMLDialogElement) {

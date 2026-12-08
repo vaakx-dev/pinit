@@ -100,7 +100,7 @@ function setHeader({ crumbs, actions = [], menu }: HeaderOptions) {
       Ellipsis,
       () => {
         const box = more.getBoundingClientRect();
-        openMenu(menu(), box.right - 220, box.bottom + 6);
+        openMenu(menu(), box.right - 220, box.bottom + 8);
       },
       { className: "icon-button", iconOnly: true },
     );

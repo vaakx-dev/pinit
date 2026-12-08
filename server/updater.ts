@@ -1,7 +1,8 @@
-import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { defaultLogger } from "./diagnostics.ts";
 import { HttpError } from "./http-error.ts";
 import { DATA_DIR, ROOT, WEB_BUILD_DIR, WEB_ENTRY } from "./paths.ts";
+import { readJsonSafe, writeJsonAtomic } from "./state-file.ts";
 
 type UpdateChannel = "stable" | "nightly";
 
@@ -13,6 +14,7 @@ interface LatestRelease {
   notes: string;
   hasApk: boolean;
   apkSize: number;
+  apkSha256?: string;
 }
 
 interface UpdateStatus {
@@ -66,6 +68,7 @@ interface ReleaseManifest {
   publishedAt?: string;
   notes?: string;
   apkSize?: number;
+  apkSha256?: string;
 }
 
 interface ResolvedRelease {
@@ -98,6 +101,41 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const APK_FILENAME = "pinit-android.apk";
 const MANIFEST_FILENAME = "update-manifest.json";
 const APK_CONTENT_TYPE = "application/vnd.android.package-archive";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
+
+function normalizeSha256(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return SHA256_HEX_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function parseRateLimitUntil(headers: Headers, nowMs: number): number | null {
+  const retryAfter = headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) return nowMs + seconds * 1000;
+  }
+  const reset = headers.get("x-ratelimit-reset");
+  if (reset) {
+    const epochSec = Number(reset);
+    if (Number.isFinite(epochSec) && epochSec > 0) {
+      const target = epochSec * 1000;
+      return target > nowMs ? target : nowMs + DEFAULT_RATE_LIMIT_BACKOFF_MS;
+    }
+  }
+  return null;
+}
+
+function isRateLimitedResponse(response: Response): boolean {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  return (
+    response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.has("retry-after") ||
+    response.headers.has("x-ratelimit-reset")
+  );
+}
 
 function isUpdateChannel(value: unknown): value is UpdateChannel {
   return value === "stable" || value === "nightly";
@@ -184,6 +222,7 @@ function createUpdater(deps: UpdaterDeps = {}) {
     });
 
   let cachedGhToken: string | null | undefined;
+  let rateLimitedUntil = 0;
   const releaseCache = new Map<UpdateChannel, { cachedAt: number; resolved: ResolvedRelease | null }>();
 
   async function githubToken(): Promise<string | null> {
@@ -232,20 +271,20 @@ function createUpdater(deps: UpdaterDeps = {}) {
   }
 
   async function readChannel(): Promise<UpdateChannel> {
-    try {
-      const file = Bun.file(channelFile);
-      if (!(await file.exists())) return "stable";
-      const parsed = (await file.json()) as { channel?: unknown };
-      return isUpdateChannel(parsed.channel) ? parsed.channel : "stable";
-    } catch {
-      return "stable";
-    }
+    return readJsonSafe<UpdateChannel>(
+      channelFile,
+      (raw) => {
+        if (!raw || typeof raw !== "object") return null;
+        const candidate = (raw as { channel?: unknown }).channel;
+        return isUpdateChannel(candidate) ? candidate : null;
+      },
+      "stable",
+    );
   }
 
   async function setChannel(value: unknown): Promise<UpdateChannel> {
     if (!isUpdateChannel(value)) throw new HttpError(400, 'Channel must be "stable" or "nightly"');
-    await mkdir(path.dirname(channelFile), { recursive: true });
-    await Bun.write(channelFile, JSON.stringify({ channel: value }, null, 2));
+    await writeJsonAtomic(channelFile, { channel: value });
     return value;
   }
 
@@ -285,8 +324,14 @@ function createUpdater(deps: UpdaterDeps = {}) {
 
   async function resolveRelease(channel: UpdateChannel, force: boolean): Promise<ResolvedRelease | null> {
     const cached = releaseCache.get(channel);
-    if (!force && cached && now() - cached.cachedAt < CACHE_TTL_MS) {
+    const currentNow = now();
+    if (!force && cached && currentNow - cached.cachedAt < CACHE_TTL_MS) {
       return cached.resolved;
+    }
+    if (currentNow < rateLimitedUntil) {
+      if (cached) return cached.resolved;
+      const waitSec = Math.max(1, Math.ceil((rateLimitedUntil - currentNow) / 1000));
+      throw new HttpError(429, `GitHub API rate limit active; try again in ${waitSec}s`);
     }
 
     const headers = await githubHeaders("application/vnd.github+json");
@@ -294,6 +339,13 @@ function createUpdater(deps: UpdaterDeps = {}) {
       headers,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    if (isRateLimitedResponse(response)) {
+      const until = parseRateLimitUntil(response.headers, currentNow) ?? currentNow + DEFAULT_RATE_LIMIT_BACKOFF_MS;
+      rateLimitedUntil = Math.max(rateLimitedUntil, until);
+      const waitSec = Math.max(1, Math.ceil((rateLimitedUntil - currentNow) / 1000));
+      void defaultLogger.warn(`GitHub Releases rate-limited (HTTP ${response.status}); backing off for ${waitSec}s`);
+      throw new HttpError(429, `GitHub API rate limit reached; try again in ${waitSec}s`);
+    }
     if (!response.ok) {
       throw new HttpError(502, `GitHub Releases returned HTTP ${response.status}`);
     }
@@ -316,6 +368,7 @@ function createUpdater(deps: UpdaterDeps = {}) {
     const publishedAt = manifest?.publishedAt || match.published_at || match.created_at || "";
     const notes = (manifest?.notes ?? match.body ?? "").trim();
     const apkSize = apkAsset?.size ?? manifest?.apkSize ?? 0;
+    const apkSha256 = normalizeSha256(manifest?.apkSha256);
 
     const resolved: ResolvedRelease = {
       tagName: match.tag_name,
@@ -328,6 +381,7 @@ function createUpdater(deps: UpdaterDeps = {}) {
         notes,
         hasApk: apkAsset !== null,
         apkSize,
+        ...(apkSha256 ? { apkSha256 } : {}),
       },
     };
     releaseCache.set(channel, { cachedAt: now(), resolved });
@@ -445,6 +499,20 @@ function createUpdater(deps: UpdaterDeps = {}) {
       "Content-Disposition": `attachment; filename="${APK_FILENAME}"`,
       "Cache-Control": "no-store",
     });
+
+    const expectedSha256 = resolved.latest.apkSha256;
+    if (expectedSha256) {
+      const bytes = new Uint8Array(await upstream.arrayBuffer());
+      const actualSha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+      if (actualSha256 !== expectedSha256) {
+        void defaultLogger.error(`APK SHA-256 mismatch for ${channel}: expected ${expectedSha256}, got ${actualSha256}`);
+        throw new HttpError(502, "Downloaded APK failed SHA-256 integrity verification");
+      }
+      headers.set("Content-Length", String(bytes.byteLength));
+      headers.set("X-Pinit-Apk-Sha256", expectedSha256);
+      return new Response(bytes, { status: 200, headers });
+    }
+
     const contentLength = upstream.headers.get("content-length") || (resolved.latest.apkSize > 0 ? String(resolved.latest.apkSize) : "");
     if (contentLength) headers.set("Content-Length", contentLength);
 

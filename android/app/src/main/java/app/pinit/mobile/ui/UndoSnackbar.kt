@@ -1,12 +1,12 @@
 package app.pinit.mobile.ui
 
 import android.graphics.Typeface
+import android.graphics.drawable.InsetDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -14,7 +14,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 private const val DEFAULT_DURATION_MS = 4000L
-private const val ANIMATION_MS = 180L
 private const val SLIDE_OFFSET_DP = 24f
 private const val HORIZONTAL_MARGIN_DP = 16
 
@@ -85,16 +84,23 @@ class UndoSnackbar(
             }
         }
         val undoButton = TextView(context).apply {
+            val vInset = context.dp(4)
             text = actionLabel
             gravity = Gravity.CENTER
             includeFontPadding = false
             setTextColor(Palette.ON_INK)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            background = context.interactiveDrawable(Palette.INK, Radii.CONTROL, Palette.INK_RIPPLE)
+            background = InsetDrawable(
+                context.interactiveDrawable(Palette.INK, Radii.CONTROL, Palette.INK_RIPPLE),
+                0,
+                vInset,
+                0,
+                vInset,
+            )
             setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
-            minHeight = context.dp(48)
-            minWidth = context.dp(48)
+            minHeight = context.dp(44)
+            minWidth = context.dp(44)
             isClickable = true
             isFocusable = true
             setOnClickListener { triggerUndo() }
@@ -159,8 +165,8 @@ class UndoSnackbar(
         bar.animate()
             .alpha(1f)
             .translationY(0f)
-            .setDuration(ANIMATION_MS)
-            .setInterpolator(DecelerateInterpolator())
+            .setDuration(TRANSITION_MS)
+            .setInterpolator(MODAL_EASE)
             .start()
     }
 
@@ -172,8 +178,8 @@ class UndoSnackbar(
         bar.animate()
             .alpha(0f)
             .translationY(context.dpF(SLIDE_OFFSET_DP))
-            .setDuration(ANIMATION_MS)
-            .setInterpolator(DecelerateInterpolator())
+            .setDuration(TRANSITION_MS)
+            .setInterpolator(MODAL_EASE)
             .withEndAction { host.removeView(bar) }
             .start()
     }

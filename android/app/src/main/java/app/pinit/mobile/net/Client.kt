@@ -109,6 +109,43 @@ class PinitClient(
         localLibrary.close()
     }
 
+    suspend fun importLocalBackup(folders: List<Folder>, pins: List<Pin>): Result<Int> = runNetwork {
+        val existing = localLibrary.getLibrary()
+        val folderIdByName = existing.folders.associate { it.name.lowercase() to it.id }.toMutableMap()
+        val remappedIds = mutableMapOf<String, String>()
+        for (folder in folders) {
+            val existingId = folderIdByName[folder.name.lowercase()]
+            if (existingId != null) {
+                remappedIds[folder.id] = existingId
+            } else {
+                val created = localLibrary.createFolder(folder.name, null)
+                folderIdByName[created.name.lowercase()] = created.id
+                remappedIds[folder.id] = created.id
+            }
+        }
+        var importedPins = 0
+        var fallbackFolderId: String? = null
+        for (pin in pins) {
+            val mappedFolders = pin.folderIds.mapNotNull { remappedIds[it] }.distinct()
+            val primaryFolder = mappedFolders.firstOrNull() ?: run {
+                fallbackFolderId ?: run {
+                    val existing = folderIdByName["imported"]
+                    val resolved = existing ?: localLibrary.createFolder("Imported", null).also {
+                        folderIdByName[it.name.lowercase()] = it.id
+                    }.id
+                    fallbackFolderId = resolved
+                    resolved
+                }
+            }
+            localLibrary.savePin(pin, primaryFolder)
+            mappedFolders.drop(1).forEach { extraFolder ->
+                localLibrary.addPinToFolder(pin, extraFolder)
+            }
+            importedPins += 1
+        }
+        importedPins
+    }
+
     fun baseUrl(): String {
         if (isStandalone) return ""
         val primary = settings.serverUrl

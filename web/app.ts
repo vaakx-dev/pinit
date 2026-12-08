@@ -1,17 +1,22 @@
-import { Folder, House, LayoutGrid, Search } from "lucide";
+import { Folder, House, LayoutGrid, Search, Settings } from "lucide";
 import type { Me, SyncStatus } from "../shared/types.ts";
 import { renderAccount, renderMobileStatus } from "./account.ts";
 import { api } from "./api.ts";
+import { installCrashBoundary } from "./diagnostics.ts";
 import { $, el, icon } from "./dom.ts";
 import { onLibraryChange, reloadLibrary, watchSync } from "./library.ts";
 import { attachSwipeDismiss, setUpMenu } from "./menu.ts";
 import { isRemoteView, redraw, startNavigation } from "./navigation.ts";
+import { openPalette, setUpPalette } from "./palette.ts";
 import { setUpPhone } from "./phone.ts";
 import { refreshSavedIn } from "./pin-page.ts";
+import { initPreferences } from "./preferences.ts";
 import { isSelecting, stopSelecting } from "./selection.ts";
+import { clearSettingsSearch, exitSettings } from "./settings.ts";
 import { renderSidebar, renderSyncIndicator, setUpSidebar } from "./sidebar.ts";
 import { onSyncChange, onThisPc, setSync, state } from "./state.ts";
-import { checkUpdatesQuietly, onUpdateChange, setUpUpdates } from "./updates.ts";
+import { dismissTopToast } from "./toast.ts";
+import { checkUpdatesQuietly, hasAvailableUpdate, onUpdateChange } from "./updates.ts";
 import { currentView, route } from "./views.ts";
 
 type SearchScope = "search" | "mine";
@@ -21,8 +26,23 @@ const SKELETON_HEIGHTS = [240, 180, 290, 210, 260, 190, 230, 270];
 
 let searchScope: SearchScope = "search";
 
+function updateSettingsBadge() {
+  const node = document.getElementById("settings-button");
+  if (!node) return;
+  let dot = node.querySelector<HTMLElement>(".update-dot");
+  if (hasAvailableUpdate()) {
+    if (!dot) {
+      dot = el("span", { className: "update-dot", ariaLabel: "Update available" });
+      node.append(dot);
+    }
+  } else {
+    dot?.remove();
+  }
+}
+
 function setUpChrome() {
   $("home-link").prepend(icon(House));
+  $("settings-button").prepend(icon(Settings));
   for (const tab of $("tabs").querySelectorAll<HTMLElement>("[data-tab]")) {
     tab.prepend(icon(TAB_ICONS[tab.dataset.tab as keyof typeof TAB_ICONS]));
   }
@@ -73,6 +93,11 @@ function setUpSearch() {
   window.addEventListener("hashchange", syncSearchScopeFromRoute);
 }
 
+function isTypingTarget(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.matches("input, textarea, select") || target.isContentEditable;
+}
+
 function setUpDialogs() {
   for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog:not(#menu)")) {
     dialog.addEventListener("click", (event) => {
@@ -81,7 +106,52 @@ function setUpDialogs() {
   }
   attachSwipeDismiss($<HTMLDialogElement>("picker-dialog"));
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && isSelecting() && !document.querySelector("dialog[open]")) stopSelecting();
+    if (event.isComposing) return;
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      openPalette();
+      return;
+    }
+    if (mod && event.key === ",") {
+      event.preventDefault();
+      location.hash = "#/settings";
+      return;
+    }
+    if (event.key === "/" && !mod && !event.altKey && !isTypingTarget(event.target) && !document.querySelector("dialog[open]")) {
+      event.preventDefault();
+      const input = document.getElementById("search-input") as HTMLInputElement | null;
+      if (input && input.offsetParent) input.focus();
+      else location.hash = "#/search";
+      return;
+    }
+    if (event.key !== "Escape") return;
+    const openDialogs = [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")];
+    if (openDialogs.length) {
+      event.preventDefault();
+      openDialogs.at(-1)?.close();
+      return;
+    }
+    if (clearSettingsSearch()) {
+      event.preventDefault();
+      return;
+    }
+    if (isSelecting()) {
+      event.preventDefault();
+      stopSelecting();
+      return;
+    }
+    if (currentView() === "settings") {
+      event.preventDefault();
+      exitSettings();
+      return;
+    }
+    if (currentView() === "pin") {
+      event.preventDefault();
+      history.back();
+      return;
+    }
+    if (dismissTopToast()) event.preventDefault();
   });
 }
 
@@ -100,13 +170,15 @@ function registerServiceWorker() {
 }
 
 async function boot() {
+  installCrashBoundary();
+  initPreferences();
   document.body.dataset.booting = "true";
   setUpChrome();
   setUpSearch();
   setUpSidebar();
   setUpMenu();
   setUpPhone();
-  setUpUpdates();
+  setUpPalette();
   setUpDialogs();
   registerServiceWorker();
   showBootSkeleton();
@@ -130,6 +202,7 @@ async function boot() {
 
   onUpdateChange(() => {
     if (!booted) return;
+    updateSettingsBadge();
     renderMobileStatus();
   });
 

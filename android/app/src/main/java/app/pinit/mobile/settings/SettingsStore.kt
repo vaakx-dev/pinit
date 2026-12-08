@@ -17,6 +17,7 @@ private const val KEY_UPDATE_CHANNEL = "update_channel"
 private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
 private const val KEY_USE_REMOTE_SERVER = "use_remote_server"
 private const val KEY_GITHUB_TOKEN = "github_token"
+private const val KEY_SHAKE_TO_REPORT = "shake_to_report"
 private const val MAX_RECENT_SEARCHES = 10
 
 class SettingsStore(context: Context) {
@@ -87,6 +88,34 @@ class SettingsStore(context: Context) {
         set(value) {
             prefs.edit().putString(KEY_GITHUB_TOKEN, value.trim()).apply()
         }
+
+    var shakeToReport: Boolean
+        get() = prefs.getBoolean(KEY_SHAKE_TO_REPORT, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHAKE_TO_REPORT, value).apply()
+        }
+
+    fun applyImportedPreferences(imported: ImportedPreferences) {
+        val editor = prefs.edit()
+        imported.dataSaver?.let { editor.putBoolean(KEY_DATA_SAVER, it) }
+        imported.showTitles?.let { editor.putBoolean(KEY_SHOW_TITLES, it) }
+        imported.updateChannel?.let { editor.putString(KEY_UPDATE_CHANNEL, normalizeChannel(it)) }
+        imported.autoCheckUpdates?.let { editor.putBoolean(KEY_AUTO_CHECK_UPDATES, it) }
+        imported.shakeToReport?.let { editor.putBoolean(KEY_SHAKE_TO_REPORT, it) }
+        editor.apply()
+    }
+
+    fun resetToDefaults() {
+        prefs.edit()
+            .putBoolean(KEY_DATA_SAVER, true)
+            .putBoolean(KEY_SHOW_TITLES, true)
+            .putString(KEY_UPDATE_CHANNEL, normalizeChannel(BuildConfig.UPDATE_CHANNEL))
+            .putBoolean(KEY_AUTO_CHECK_UPDATES, true)
+            .putBoolean(KEY_SHAKE_TO_REPORT, true)
+            .putBoolean(KEY_USE_REMOTE_SERVER, false)
+            .remove(KEY_RECENT_SEARCHES)
+            .apply()
+    }
 
     val recentSearches: List<String>
         get() = readRecentSearches()

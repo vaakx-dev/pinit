@@ -679,6 +679,9 @@ class DirectPinterestClient(
         val notes = (manifest?.optCleanString("notes")?.ifBlank { null }
             ?: match.optCleanString("body")).trim()
         val apkSize = apkAsset?.size ?: manifest?.optLong("apkSize", 0L)?.coerceAtLeast(0L) ?: 0L
+        val apkSha256 = (manifest?.optCleanString("apkSha256")?.ifBlank { null }
+            ?: manifest?.optCleanString("sha256")?.ifBlank { null }
+            ?: "").lowercase()
 
         return ResolvedGitHubRelease(
             release = ReleaseInfo(
@@ -689,6 +692,7 @@ class DirectPinterestClient(
                 notes = notes,
                 hasApk = apkAsset != null,
                 apkSize = apkSize,
+                apkSha256 = apkSha256,
             ),
             apkAssetUrl = apkAsset?.url,
         )

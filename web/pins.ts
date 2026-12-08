@@ -19,13 +19,13 @@ import { makeDraggable } from "./folder-actions.ts";
 import { rememberTrail } from "./header.ts";
 import { openMenu, type MenuItem } from "./menu.ts";
 import { onPageLifecycle } from "./navigation.ts";
+import { columnWidthForDensity, onPreferencesChange, preferences } from "./preferences.ts";
 import { openMove, openSave, removeFromFolder } from "./save.ts";
 import { canSelect, isSelecting, registerCard, selectedPins, startSelecting, togglePin } from "./selection.ts";
 import { folderPath, imageKey, knownPins, libraryPin, placeLabel, placeRoute } from "./state.ts";
 import { toast, toastError } from "./toast.ts";
 
-const COLUMN_WIDTH = 236;
-const COLUMN_GAP = 16;
+const COLUMN_GAP = 12;
 const PRELOAD_MARGIN_PX = 1200;
 const EAGER_LOAD_COUNT = 8;
 const HIGH_PRIORITY_COUNT = 4;
@@ -110,16 +110,19 @@ function pinMenu(pin: Pin, folderId: string | null, quickSave?: QuickSave, saveB
 }
 
 function pinImage(pin: Pin, index: number) {
+  const saveData = preferences().dataSaver;
   const image = el("img", {
-    src: pin.image,
-    srcset: `${pin.smallImage} 236w, ${pin.image} 474w`,
-    sizes: "(max-width: 760px) 50vw, 236px",
+    src: saveData ? pin.smallImage : pin.image,
     width: pin.width,
     height: pin.height,
     alt: pin.title,
     loading: index < EAGER_LOAD_COUNT ? "eager" : "lazy",
     decoding: "async",
   });
+  if (!saveData) {
+    image.srcset = `${pin.smallImage} 236w, ${pin.image} 474w`;
+    image.sizes = `(max-width: 768px) 50vw, ${columnWidthForDensity()}px`;
+  }
   if (index < HIGH_PRIORITY_COUNT) image.fetchPriority = "high";
   image.style.background = pin.color;
   image.style.aspectRatio = `${pin.width} / ${pin.height}`;
@@ -147,7 +150,7 @@ function cardButtons(pin: Pin, folderId: string | null, quickSave: QuickSave | u
     const items = menu();
     if (!items.length) return;
     const box = anchor.getBoundingClientRect();
-    openMenu(items, box.left, box.bottom + 4, pin.title);
+    openMenu(items, box.left, box.bottom + 8, pin.title);
   };
   const more = button(
     "More",
@@ -261,8 +264,10 @@ function pinCard(pin: Pin, folderId: string | null = null, quickSave?: QuickSave
   return card;
 }
 
-const columnCount = (width: number) =>
-  Math.max(2, Math.floor((width + COLUMN_GAP) / (COLUMN_WIDTH + COLUMN_GAP)));
+const columnCount = (width: number) => {
+  const colWidth = columnWidthForDensity();
+  return Math.max(2, Math.floor((width + COLUMN_GAP) / (colWidth + COLUMN_GAP)));
+};
 
 function masonry(signal?: AbortSignal) {
   const node = el("div", { className: "grid" });
@@ -299,7 +304,11 @@ function masonry(signal?: AbortSignal) {
   });
   resizeObserver.observe(node);
 
-  const dispose = () => resizeObserver.disconnect();
+  const unsubDensity = onPreferencesChange(syncColumns);
+  const dispose = () => {
+    resizeObserver.disconnect();
+    unsubDensity();
+  };
   signal?.addEventListener("abort", dispose, { once: true });
 
   onPageLifecycle(node, {
