@@ -8,16 +8,30 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
+import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.annotation.DrawableRes
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import app.pinit.mobile.R
+import app.pinit.mobile.pin.Folder
 
 object Palette {
     const val PAGE = 0xFF141414.toInt()
@@ -51,6 +65,33 @@ object Radii {
 
 fun Context.dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 fun Context.dpF(value: Float): Float = value * resources.displayMetrics.density
+
+fun Window.applyEdgeToEdge() {
+    WindowCompat.setDecorFitsSystemWindows(this, false)
+    addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+    @Suppress("DEPRECATION")
+    clearFlags(
+        WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION,
+    )
+    @Suppress("DEPRECATION")
+    statusBarColor = Color.TRANSPARENT
+    @Suppress("DEPRECATION")
+    navigationBarColor = Color.TRANSPARENT
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        attributes = attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        isStatusBarContrastEnforced = false
+        isNavigationBarContrastEnforced = false
+    }
+    WindowInsetsControllerCompat(this, decorView).apply {
+        isAppearanceLightStatusBars = false
+        isAppearanceLightNavigationBars = false
+    }
+}
 
 fun Context.surfaceDrawable(
     fill: Int,
@@ -104,8 +145,8 @@ private fun Context.styleInputWith(input: EditText, fill: Int, idleBorder: Int) 
     input.includeFontPadding = false
     input.gravity = Gravity.CENTER_VERTICAL
     input.background = surfaceDrawable(fill, Radii.CONTROL, idleBorder)
-    input.setPadding(dp(12), dp(8), dp(12), dp(8))
-    input.minHeight = dp(36)
+    input.setPadding(dp(12), dp(10), dp(12), dp(10))
+    input.minHeight = dp(48)
     input.setOnFocusChangeListener { _, hasFocus ->
         val border = if (hasFocus) Palette.INDICATOR else idleBorder
         input.background = surfaceDrawable(fill, Radii.CONTROL, border)
@@ -121,8 +162,8 @@ fun Context.primaryButton(label: String, radiusDp: Int = Radii.CONTROL, onClick:
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         background = interactiveDrawable(Palette.INK, radiusDp, Palette.INK_RIPPLE)
-        setPadding(dp(12), dp(8), dp(12), dp(8))
-        minHeight = dp(36)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        minHeight = dp(48)
         isClickable = true
         isFocusable = true
         setOnClickListener { onClick() }
@@ -141,8 +182,8 @@ fun Context.secondaryButton(
     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     background = interactiveDrawable(Palette.RAISED, radiusDp, Palette.MONO_RIPPLE, Palette.HAIRLINE)
-    setPadding(dp(12), dp(8), dp(12), dp(8))
-    minHeight = dp(36)
+    setPadding(dp(14), dp(12), dp(14), dp(12))
+    minHeight = dp(48)
     isClickable = true
     isFocusable = true
     setOnClickListener { onClick() }
@@ -219,6 +260,7 @@ fun Context.toggleRow(
         gravity = Gravity.CENTER_VERTICAL
         background = interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
         setPadding(dp(14), dp(10), dp(14), dp(10))
+        minimumHeight = dp(48)
         isClickable = true
         isFocusable = true
     }
@@ -292,8 +334,8 @@ fun Context.showChoiceDialog(
             setTextColor(Palette.TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            minHeight = dp(40)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minHeight = dp(48)
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -327,6 +369,460 @@ fun Context.showChoiceDialog(
     panel.addView(cancelWrap)
 
     dialog.setContentView(panel)
-    dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    dialog.window?.let { win ->
+        win.applyEdgeToEdge()
+        win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    }
+    dialog.show()
+}
+
+fun Context.headerIconButton(
+    @DrawableRes iconRes: Int,
+    contentDesc: String,
+    tint: Int = Palette.TEXT,
+    onClick: () -> Unit,
+): ImageView = ImageView(this).apply {
+    setImageResource(iconRes)
+    setColorFilter(tint)
+    contentDescription = contentDesc
+    scaleType = ImageView.ScaleType.CENTER_INSIDE
+    background = interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
+    setPadding(dp(14), dp(14), dp(14), dp(14))
+    minimumWidth = dp(48)
+    minimumHeight = dp(48)
+    isClickable = true
+    isFocusable = true
+    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+    setOnClickListener { onClick() }
+}
+
+fun Context.segmentedControl(
+    labels: List<String>,
+    initialIndex: Int = 0,
+    onSelected: (Int) -> Unit,
+): Pair<LinearLayout, (Int) -> Unit> {
+    val track = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = surfaceDrawable(Palette.RAISED, Radii.CONTROL, Palette.HAIRLINE)
+        setPadding(dp(2), dp(2), dp(2), dp(2))
+        minimumHeight = dp(48)
+    }
+    val buttons = mutableListOf<TextView>()
+    var active = initialIndex
+
+    fun applySelection(index: Int) {
+        active = index
+        buttons.forEachIndexed { i, btn ->
+            val selected = i == active
+            btn.setTextColor(if (selected) Palette.TEXT else Palette.MUTED)
+            btn.typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
+            btn.background = if (selected) {
+                surfaceDrawable(Palette.SELECTED, Radii.INNER)
+            } else {
+                interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
+            }
+        }
+    }
+
+    labels.forEachIndexed { index, label ->
+        val btn = TextView(this).apply {
+            text = label
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = dp(44)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                if (active != index) {
+                    applySelection(index)
+                    onSelected(index)
+                }
+            }
+        }
+        buttons.add(btn)
+        track.addView(
+            btn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
+        )
+    }
+    applySelection(initialIndex)
+    return track to ::applySelection
+}
+
+fun Context.showActionSheet(
+    title: String,
+    items: List<Pair<Int, String>>,
+    onPicked: (Int) -> Unit,
+) {
+    val dialog = Dialog(this)
+    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+    dialog.setCanceledOnTouchOutside(true)
+
+    val radius = dpF(Radii.CARD.toFloat())
+    val strokePx = dp(1).coerceAtLeast(1)
+    val shape = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(Palette.SURFACE)
+        cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+        setStroke(strokePx, Palette.BORDER)
+    }
+    val sheet = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = InsetDrawable(shape, 0, 0, 0, -strokePx)
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+    }
+    val handle = View(this).apply {
+        background = surfaceDrawable(Palette.BORDER, Radii.INNER)
+        layoutParams = LinearLayout.LayoutParams(dp(32), dp(3)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(8)
+            bottomMargin = dp(4)
+        }
+    }
+    val header = TextView(this).apply {
+        text = title
+        includeFontPadding = false
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setTextColor(Palette.MUTED)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(14), dp(6), dp(14), dp(10))
+    }
+    sheet.addView(handle)
+    sheet.addView(header)
+    sheet.addView(hairlineDivider())
+
+    items.forEachIndexed { index, (iconRes, label) ->
+        if (index > 0) sheet.addView(hairlineDivider(insetDp = 14))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = interactiveDrawable(Color.TRANSPARENT, 0)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dialog.dismiss()
+                onPicked(index)
+            }
+        }
+        val icon = ImageView(this).apply {
+            setImageResource(iconRes)
+            setColorFilter(Palette.MUTED)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                marginEnd = dp(12)
+            }
+        }
+        val textView = TextView(this).apply {
+            text = label
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        row.addView(icon)
+        row.addView(textView)
+        sheet.addView(row)
+    }
+
+    val baseBottom = dp(8)
+    sheet.setPadding(0, 0, 0, baseBottom)
+    ViewCompat.setOnApplyWindowInsetsListener(sheet) { view, insets ->
+        val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+        view.setPadding(0, 0, 0, baseBottom + navBottom)
+        insets
+    }
+
+    dialog.setContentView(sheet)
+    dialog.window?.let { win ->
+        win.applyEdgeToEdge()
+        win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        win.setGravity(Gravity.BOTTOM)
+        win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        win.setDimAmount(0.6f)
+    }
+    dialog.show()
+    ViewCompat.requestApplyInsets(sheet)
+    sheet.translationY = dpF(200f)
+    sheet.animate().translationY(0f).setDuration(180L).setInterpolator(DecelerateInterpolator()).start()
+}
+
+fun Context.showTextInputDialog(
+    title: String,
+    hint: String,
+    initialValue: String = "",
+    confirmLabel: String = "Save",
+    inputType: Int = InputType.TYPE_CLASS_TEXT,
+    onSubmit: (String) -> Unit,
+) {
+    val dialog = Dialog(this)
+    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+    val panel = panelContainer(paddingDp = 0).apply {
+        layoutParams = ViewGroup.LayoutParams(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+    val header = TextView(this).apply {
+        text = title
+        includeFontPadding = false
+        setTextColor(Palette.TEXT)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+    }
+    panel.addView(header)
+    panel.addView(hairlineDivider())
+
+    val body = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(14), dp(14), dp(14))
+    }
+    val input = EditText(this).apply {
+        this.hint = hint
+        this.inputType = inputType
+        setSingleLine(true)
+        styleField(this)
+        if (initialValue.isNotEmpty()) {
+            setText(initialValue)
+            setSelection(initialValue.length)
+        }
+    }
+    body.addView(
+        input,
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+    )
+
+    val buttons = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, dp(12), 0, 0)
+    }
+    val cancelBtn = secondaryButton("Cancel", textColor = Palette.MUTED) { dialog.dismiss() }
+    val okBtn = primaryButton(confirmLabel) {
+        val value = input.text.toString().trim()
+        if (value.isNotEmpty()) {
+            dialog.dismiss()
+            onSubmit(value)
+        }
+    }
+    buttons.addView(cancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        marginEnd = dp(8)
+    })
+    buttons.addView(okBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+    body.addView(buttons)
+    panel.addView(body)
+
+    dialog.setContentView(panel)
+    dialog.window?.let { win ->
+        win.applyEdgeToEdge()
+        win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    }
+    dialog.show()
+}
+
+fun Context.showConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+) {
+    val dialog = Dialog(this)
+    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+    val panel = panelContainer(paddingDp = 0).apply {
+        layoutParams = ViewGroup.LayoutParams(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+    val header = TextView(this).apply {
+        text = title
+        includeFontPadding = false
+        setTextColor(Palette.TEXT)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+    }
+    panel.addView(header)
+    panel.addView(hairlineDivider())
+
+    val body = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(14))
+    }
+    val msg = TextView(this).apply {
+        text = message
+        setTextColor(Palette.MUTED)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+    }
+    body.addView(msg)
+
+    val buttons = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, dp(14), 0, 0)
+    }
+    val cancelBtn = secondaryButton("Cancel", textColor = Palette.MUTED) { dialog.dismiss() }
+    val okBtn = primaryButton(confirmLabel) {
+        dialog.dismiss()
+        onConfirm()
+    }
+    buttons.addView(cancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        marginEnd = dp(8)
+    })
+    buttons.addView(okBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+    body.addView(buttons)
+    panel.addView(body)
+
+    dialog.setContentView(panel)
+    dialog.window?.let { win ->
+        win.applyEdgeToEdge()
+        win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    }
+    dialog.show()
+}
+
+fun Context.showMultiFolderDialog(
+    title: String,
+    folders: List<Folder>,
+    initialSelected: Set<String>,
+    onCreateFolder: (() -> Unit)? = null,
+    onApply: (Set<String>) -> Unit,
+) {
+    val dialog = Dialog(this)
+    dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+    val selected = initialSelected.toMutableSet()
+
+    val panel = panelContainer(paddingDp = 0).apply {
+        layoutParams = ViewGroup.LayoutParams(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+    val header = TextView(this).apply {
+        text = title
+        includeFontPadding = false
+        setTextColor(Palette.TEXT)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+    }
+    panel.addView(header)
+    panel.addView(hairlineDivider())
+
+    val list = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+    folders.forEachIndexed { index, folder ->
+        if (index > 0) list.addView(hairlineDivider(insetDp = 14))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+        }
+        val checkBox = TextView(this).apply {
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                marginEnd = dp(12)
+            }
+        }
+        val nameView = TextView(this).apply {
+            text = folder.name
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        fun renderCheck() {
+            val isChecked = folder.id in selected
+            checkBox.text = if (isChecked) "✓" else ""
+            checkBox.setTextColor(Palette.ON_INK)
+            checkBox.background = if (isChecked) {
+                surfaceDrawable(Palette.INK, Radii.INNER)
+            } else {
+                surfaceDrawable(Palette.RAISED, Radii.INNER, Palette.BORDER)
+            }
+        }
+        renderCheck()
+        row.setOnClickListener {
+            if (folder.id in selected) selected.remove(folder.id) else selected.add(folder.id)
+            renderCheck()
+        }
+        row.addView(checkBox)
+        row.addView(nameView)
+        list.addView(row)
+    }
+
+    if (onCreateFolder != null) {
+        if (folders.isNotEmpty()) list.addView(hairlineDivider(insetDp = 14))
+        val newRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dialog.dismiss()
+                onCreateFolder()
+            }
+        }
+        val plusIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_plus)
+            setColorFilter(Palette.MUTED)
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                marginEnd = dp(12)
+            }
+        }
+        val label = TextView(this).apply {
+            text = "New folder"
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        newRow.addView(plusIcon)
+        newRow.addView(label)
+        list.addView(newRow)
+    }
+
+    val scroll = ScrollView(this).apply {
+        addView(list)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        )
+    }
+    panel.addView(scroll)
+    panel.addView(hairlineDivider())
+
+    val footer = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+    }
+    val cancelBtn = secondaryButton("Cancel", textColor = Palette.MUTED) { dialog.dismiss() }
+    val applyBtn = primaryButton("Done") {
+        dialog.dismiss()
+        onApply(selected)
+    }
+    footer.addView(cancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        marginEnd = dp(8)
+    })
+    footer.addView(applyBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+    panel.addView(footer)
+
+    dialog.setContentView(panel)
+    dialog.window?.let { win ->
+        win.applyEdgeToEdge()
+        win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    }
     dialog.show()
 }

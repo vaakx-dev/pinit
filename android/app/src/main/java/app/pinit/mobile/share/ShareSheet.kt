@@ -10,6 +10,7 @@ import app.pinit.mobile.net.PinitClient
 import app.pinit.mobile.pin.Folder
 import app.pinit.mobile.pin.Library
 import app.pinit.mobile.ui.showChoiceDialog
+import app.pinit.mobile.ui.showTextInputDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -34,14 +35,25 @@ class ShareSheet(
                 Toast.makeText(context, "No URL found in shared text", Toast.LENGTH_SHORT).show()
                 return
             }
-            pickFolder("Import URL to folder", allowAuto = true) { folder ->
-                importUrl(url, folder?.id)
-            }
+            importUrlWithFolderPicker(url)
         } else if (type.startsWith("image/")) {
             val uri = readSharedStream(intent) ?: return
-            pickFolder("Upload image to folder", allowAuto = false) { folder ->
-                if (folder != null) uploadImage(uri, type, folder)
-            }
+            uploadPickedImage(uri, type)
+        }
+    }
+
+    fun importUrlWithFolderPicker(url: String) {
+        pickFolder("Import URL to folder", allowAuto = true) { folder ->
+            importUrl(url, folder?.id)
+        }
+    }
+
+    fun uploadPickedImage(uri: Uri, mimeType: String? = null) {
+        val resolvedMime = mimeType?.takeIf { it.startsWith("image/") }
+            ?: context.contentResolver.getType(uri)?.takeIf { it.startsWith("image/") }
+            ?: "image/jpeg"
+        pickFolder("Upload image to folder", allowAuto = false) { folder ->
+            if (folder != null) uploadImage(uri, resolvedMime, folder)
         }
     }
 
@@ -56,18 +68,40 @@ class ShareSheet(
     private fun pickFolder(title: String, allowAuto: Boolean, onPicked: (Folder?) -> Unit) {
         val folders = libraryProvider().folders
         if (folders.isEmpty() && !allowAuto) {
-            Toast.makeText(context, "Create a folder in Pinit first", Toast.LENGTH_SHORT).show()
+            promptNewFolder { created -> onPicked(created) }
             return
         }
         val labels = buildList {
             if (allowAuto) add("Auto-create / Default folder")
             folders.forEach { add(it.name) }
+            add("+ New folder")
         }
         context.showChoiceDialog(title, labels) { which ->
-            if (allowAuto) {
+            val newIndex = labels.lastIndex
+            if (which == newIndex) {
+                promptNewFolder { created -> onPicked(created) }
+            } else if (allowAuto) {
                 onPicked(if (which == 0) null else folders[which - 1])
             } else {
                 onPicked(folders[which])
+            }
+        }
+    }
+
+    private fun promptNewFolder(onCreated: (Folder) -> Unit) {
+        context.showTextInputDialog(
+            title = "New folder",
+            hint = "Folder name",
+            confirmLabel = "Create",
+        ) { name ->
+            scope.launch {
+                client.createFolder(name).onSuccess { folder ->
+                    Toast.makeText(context, "Created ${folder.name}", Toast.LENGTH_SHORT).show()
+                    onImported()
+                    onCreated(folder)
+                }.onFailure { err ->
+                    Toast.makeText(context, err.message ?: "Could not create folder", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }

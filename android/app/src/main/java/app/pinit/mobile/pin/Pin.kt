@@ -4,7 +4,7 @@ import android.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val PINIMG_SIZE_SEGMENT = Regex("/(originals|1200x|736x|564x|474x)/")
+private val PINIMG_SIZE_SEGMENT = Regex("/(originals|1200x|736x|564x|474x|236x)/")
 
 data class Pin(
     val id: String,
@@ -27,7 +27,7 @@ data class Pin(
 
     fun placeholderColor(): Int = runCatching {
         Color.parseColor(color)
-    }.getOrDefault(0xFF1F222C.toInt())
+    }.getOrDefault(0xFF1F1F1F.toInt())
 
     fun thumbUrl(baseUrl: String, targetWidth: Int, compact: Boolean = true): String {
         val raw = if (compact) {
@@ -37,12 +37,13 @@ data class Pin(
         }
         val resolved = resolveUrl(baseUrl, raw)
         if (resolved.contains("/uploads/")) {
-            val width = if (compact) targetWidth.coerceIn(160, 720) else (targetWidth * 2).coerceIn(480, 1440)
+            val width = if (compact) targetWidth.coerceIn(160, 480) else (targetWidth * 2).coerceIn(480, 1200)
             val sep = if (resolved.contains("?")) "&" else "?"
             return "$resolved${sep}w=$width"
         }
-        if (compact && resolved.contains("pinimg.com/")) {
-            return PINIMG_SIZE_SEGMENT.replace(resolved, "/236x/")
+        if (resolved.contains("pinimg.com/")) {
+            val bucket = if (compact) "/236x/" else "/474x/"
+            return PINIMG_SIZE_SEGMENT.replace(resolved, bucket)
         }
         return resolved
     }

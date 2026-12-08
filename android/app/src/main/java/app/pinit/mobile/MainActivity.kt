@@ -7,10 +7,13 @@ import android.graphics.Outline
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
@@ -23,6 +26,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -31,36 +36,55 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import app.pinit.mobile.media.ImageStore
+import app.pinit.mobile.media.copyToClipboard
+import app.pinit.mobile.media.saveBitmapToGallery
+import app.pinit.mobile.media.sharePinUrl
+import app.pinit.mobile.net.ConnectivityObserver
 import app.pinit.mobile.net.DataStats
 import app.pinit.mobile.net.PinitClient
 import app.pinit.mobile.net.formatBytes
+import app.pinit.mobile.pin.Folder
 import app.pinit.mobile.pin.Library
 import app.pinit.mobile.pin.LibraryFilter
+import app.pinit.mobile.pin.Pin
 import app.pinit.mobile.pin.PinDetailDialog
 import app.pinit.mobile.pin.PinGridAdapter
 import app.pinit.mobile.settings.SettingsStore
 import app.pinit.mobile.settings.normalizeServerUrl
 import app.pinit.mobile.share.ShareSheet
 import app.pinit.mobile.ui.Palette
+import app.pinit.mobile.ui.PinQuickAction
 import app.pinit.mobile.ui.Radii
+import app.pinit.mobile.ui.applyEdgeToEdge
 import app.pinit.mobile.ui.dp
 import app.pinit.mobile.ui.dpF
 import app.pinit.mobile.ui.hairlineDivider
+import app.pinit.mobile.ui.headerIconButton
 import app.pinit.mobile.ui.interactiveDrawable
 import app.pinit.mobile.ui.metricTile
 import app.pinit.mobile.ui.panelContainer
 import app.pinit.mobile.ui.primaryButton
 import app.pinit.mobile.ui.secondaryButton
 import app.pinit.mobile.ui.sectionHeader
+import app.pinit.mobile.ui.segmentedControl
+import app.pinit.mobile.ui.showActionSheet
+import app.pinit.mobile.ui.showChoiceDialog
+import app.pinit.mobile.ui.showConfirmDialog
+import app.pinit.mobile.ui.showMultiFolderDialog
+import app.pinit.mobile.ui.showPinQuickSheet
+import app.pinit.mobile.ui.showTextInputDialog
+import app.pinit.mobile.ui.showUndoSnackbar
 import app.pinit.mobile.ui.styleField
-import app.pinit.mobile.ui.styleSearchInput
 import app.pinit.mobile.ui.surfaceDrawable
 import app.pinit.mobile.ui.toggleRow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class Tab(val label: String, val iconRes: Int) {
     LIBRARY("Library", R.drawable.ic_library),
@@ -68,6 +92,25 @@ private enum class Tab(val label: String, val iconRes: Int) {
     SEARCH("Search", R.drawable.ic_search),
     SETTINGS("Settings", R.drawable.ic_settings),
 }
+
+private enum class ExploreMode { IDEAS, EXPLORE }
+
+private enum class SearchScope { PINTEREST, LIBRARY }
+
+private data class ExploreTopic(val label: String, val category: String?)
+
+private val EXPLORE_TOPICS = listOf(
+    ExploreTopic("Featured", null),
+    ExploreTopic("Art", "art"),
+    ExploreTopic("Architecture", "architecture"),
+    ExploreTopic("Design", "design"),
+    ExploreTopic("Photography", "photography"),
+    ExploreTopic("Fashion", "fashion"),
+    ExploreTopic("Illustrations", "illustrations"),
+    ExploreTopic("3D", "3d"),
+)
+
+private const val SEARCH_DEBOUNCE_MS = 350L
 
 private data class TabItemViews(
     val container: LinearLayout,
@@ -82,12 +125,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var stats: DataStats
     private lateinit var client: PinitClient
     private lateinit var images: ImageStore
+    private lateinit var connectivity: ConnectivityObserver
     private lateinit var detailDialog: PinDetailDialog
     private lateinit var shareSheet: ShareSheet
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var connectView: View
+    private lateinit var connectContent: LinearLayout
     private lateinit var mainView: View
+    private lateinit var bottomBar: View
+    private lateinit var offlineBanner: LinearLayout
+    private lateinit var offlineBannerText: TextView
+    private lateinit var libraryHeader: LinearLayout
+    private lateinit var exploreHeader: LinearLayout
+    private lateinit var searchChrome: LinearLayout
+    private lateinit var settingsHeader: LinearLayout
+    private var topInsetPx = 0
+    private var navBottomInsetPx = 0
+    private var imeBottomInsetPx = 0
+    private var sideLeftInsetPx = 0
+    private var sideRightInsetPx = 0
 
     private lateinit var connectInput: EditText
     private lateinit var connectStatus: TextView
@@ -102,49 +159,73 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var libraryCountMeta: TextView
     private lateinit var chipContainer: LinearLayout
+    private lateinit var libraryGrid: RecyclerView
     private lateinit var libraryRefresh: SwipeRefreshLayout
     private lateinit var libraryEmpty: TextView
     private lateinit var libraryAdapter: PinGridAdapter
 
     private lateinit var exploreCountMeta: TextView
+    private lateinit var exploreTopicScroll: HorizontalScrollView
+    private lateinit var exploreTopicContainer: LinearLayout
+    private lateinit var exploreGrid: RecyclerView
     private lateinit var exploreRefresh: SwipeRefreshLayout
     private lateinit var exploreEmpty: TextView
     private lateinit var exploreAdapter: PinGridAdapter
+    private var exploreMode: ExploreMode = ExploreMode.IDEAS
+    private var exploreTopic: ExploreTopic = EXPLORE_TOPICS.first()
     private var exploreBookmark: String? = null
     private var exploreLoading = false
     private var exploreLoaded = false
 
     private lateinit var searchInput: EditText
+    private lateinit var searchClearBtn: ImageView
+    private lateinit var searchRecentSection: LinearLayout
+    private lateinit var searchRecentChips: LinearLayout
     private lateinit var searchStatus: TextView
+    private lateinit var searchGrid: RecyclerView
     private lateinit var searchAdapter: PinGridAdapter
+    private var searchScope: SearchScope = SearchScope.PINTEREST
     private var searchQuery = ""
     private var searchBookmark: String? = null
     private var searchLoading = false
+    private var searchDebounceJob: Job? = null
 
     private lateinit var settingsServerMeta: TextView
     private lateinit var settingsServerInput: EditText
+    private lateinit var settingsFallbackInput: EditText
     private lateinit var settingsStatusText: TextView
     private lateinit var settingsConnLabel: TextView
+    private lateinit var diagnosticsBody: LinearLayout
+    private lateinit var diagnosticsChevron: ImageView
+    private var diagnosticsExpanded = false
     private lateinit var metricHitRate: TextView
     private lateinit var metricTransfer: TextView
     private lateinit var metricSaved304: TextView
     private lateinit var metricDiskCache: TextView
 
     private var library: Library = Library.EMPTY
+    private val hiddenPinIds = mutableSetOf<String>()
     private var currentFilter: LibraryFilter = LibraryFilter.All
     private var currentTab: Tab = Tab.LIBRARY
     private var pendingShareIntent: Intent? = null
+    private var networkOnline = true
+    private var serverReachable = true
+
+    private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            shareSheet.uploadPickedImage(uri)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Palette.PAGE
-        window.navigationBarColor = Palette.PAGE
+        window.applyEdgeToEdge()
 
         settings = SettingsStore(this)
         stats = DataStats()
         client = PinitClient(this, settings, stats)
         images = ImageStore(this, client.http, stats)
+        connectivity = ConnectivityObserver(this)
         detailDialog = PinDetailDialog(
             this,
             scope,
@@ -152,6 +233,7 @@ class MainActivity : AppCompatActivity() {
             images,
             { library },
             { settings.showTitles },
+            { settings.dataSaver },
         ) {
             refreshLibrary(force = true)
         }
@@ -161,6 +243,7 @@ class MainActivity : AppCompatActivity() {
 
         buildRootUi()
         applyWindowInsets()
+        wireBackNavigation()
 
         if (intent?.action == Intent.ACTION_SEND) {
             pendingShareIntent = intent
@@ -171,6 +254,26 @@ class MainActivity : AppCompatActivity() {
         } else {
             showMainScreen()
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        connectivity.start { online ->
+            val wasOffline = !networkOnline
+            networkOnline = online
+            if (!online) {
+                serverReachable = false
+            }
+            updateConnectivityUi()
+            if (online && settings.serverUrl.isNotBlank()) {
+                checkServerHealthAndRefresh(refreshIfBack = wasOffline || !serverReachable)
+            }
+        }
+    }
+
+    override fun onStop() {
+        connectivity.stop()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -185,6 +288,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        searchDebounceJob?.cancel()
+        client.cancelSearch()
         images.close()
         scope.cancel()
         super.onDestroy()
@@ -202,11 +307,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyWindowInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
+            val topBars = insets.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val imeBars = insets.getInsets(WindowInsetsCompat.Type.ime())
+            topInsetPx = topBars.top
+            navBottomInsetPx = navBars.bottom
+            imeBottomInsetPx = imeBars.bottom
+            sideLeftInsetPx = maxOf(topBars.left, navBars.left)
+            sideRightInsetPx = maxOf(topBars.right, navBars.right)
+            applyEdgeInsets()
             insets
         }
+        ViewCompat.requestApplyInsets(rootFrame)
+    }
+
+    private fun applyEdgeInsets() {
+        val connectBottom = maxOf(navBottomInsetPx, imeBottomInsetPx)
+        connectContent.setPadding(
+            dp(16) + sideLeftInsetPx,
+            dp(20) + topInsetPx,
+            dp(16) + sideRightInsetPx,
+            dp(20) + connectBottom,
+        )
+
+        val bannerVisible = offlineBanner.visibility == View.VISIBLE
+        offlineBanner.setPadding(0, if (bannerVisible) topInsetPx else 0, 0, 0)
+        val headerTopExtra = if (bannerVisible) 0 else topInsetPx
+        libraryHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
+        exploreHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
+        settingsHeader.setPadding(dp(16), dp(6) + headerTopExtra, dp(10), dp(6))
+        searchChrome.setPadding(dp(16), dp(10) + headerTopExtra, dp(16), dp(10))
+
+        val imeOpen = imeBottomInsetPx > navBottomInsetPx
+        mainView.setPadding(sideLeftInsetPx, 0, sideRightInsetPx, if (imeOpen) imeBottomInsetPx else 0)
+        bottomBar.setPadding(0, 0, 0, if (imeOpen) 0 else navBottomInsetPx)
     }
 
     private fun buildConnectView(): View {
@@ -219,6 +354,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(20), dp(16), dp(20))
         }
+        connectContent = box
 
         val logoRadius = dpF(Radii.INNER.toFloat())
         val logo = ImageView(this).apply {
@@ -311,6 +447,9 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Palette.PAGE)
         }
 
+        offlineBanner = buildOfflineBanner()
+        container.addView(offlineBanner)
+
         tabContent = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -329,38 +468,98 @@ class MainActivity : AppCompatActivity() {
         tabContent.addView(settingsPane)
 
         container.addView(tabContent)
-        container.addView(buildBottomBar())
+        bottomBar = buildBottomBar()
+        container.addView(bottomBar)
         return container
     }
 
-    private fun buildTopHeader(titleText: String, metaText: String = ""): Pair<LinearLayout, TextView> {
+    private fun buildOfflineBanner(): LinearLayout {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.SURFACE)
+            visibility = View.GONE
+        }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Palette.PAGE)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setPadding(dp(14), dp(2), dp(8), dp(2))
+            minimumHeight = dp(48)
         }
-        val title = TextView(this).apply {
-            text = titleText
+        offlineBannerText = TextView(this).apply {
+            text = "Offline · Showing cached data"
             includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val retryBtn = TextView(this).apply {
+            text = "Retry"
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = interactiveDrawable(Palette.RAISED, Radii.CONTROL, Palette.MONO_RIPPLE, Palette.HAIRLINE)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minHeight = dp(36)
+            isClickable = true
+            isFocusable = true
+        }
+        val retryTouch = FrameLayout(this).apply {
+            minimumHeight = dp(48)
+            minimumWidth = dp(48)
+            isClickable = true
+            isFocusable = true
+            addView(
+                retryBtn,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.CENTER
+                },
+            )
+            setOnClickListener {
+                checkServerHealthAndRefresh(refreshIfBack = true)
+            }
+        }
+        row.addView(offlineBannerText)
+        row.addView(retryTouch)
+        wrapper.addView(row)
+        wrapper.addView(hairlineDivider())
+        return wrapper
+    }
+
+    private fun buildTopHeader(title: String, metaText: String = ""): Pair<LinearLayout, TextView> {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Palette.PAGE)
+            setPadding(dp(16), dp(6), dp(10), dp(6))
+            minimumHeight = dp(52)
+        }
+        val titleView = TextView(this).apply {
+            text = title
+            includeFontPadding = false
             setTextColor(Palette.TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             letterSpacing = -0.02f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val meta = TextView(this).apply {
+        val metaView = TextView(this).apply {
             text = metaText
             includeFontPadding = false
-            gravity = Gravity.CENTER_VERTICAL
             setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             fontFeatureSettings = "tnum"
+            setPadding(dp(4), 0, dp(6), 0)
         }
-        row.addView(title)
-        row.addView(meta)
-        return row to meta
+        header.addView(titleView)
+        header.addView(metaView)
+        return header to metaView
     }
 
     private fun buildLibraryPane(): View {
@@ -369,30 +568,42 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Palette.CANVAS)
         }
 
-        val (header, countMeta) = buildTopHeader("Library")
+        val (header, countMeta) = buildTopHeader("Library", "0 pins")
+        libraryHeader = header
         libraryCountMeta = countMeta
+        val syncBtn = headerIconButton(R.drawable.ic_refresh, "Sync Pinterest", Palette.MUTED) {
+            triggerPinterestSync()
+        }
+        val addBtn = headerIconButton(R.drawable.ic_plus, "Add to library", Palette.TEXT) {
+            openLibraryAddSheet()
+        }
+        header.addView(syncBtn)
+        header.addView(addBtn)
         col.addView(header)
         col.addView(hairlineDivider())
 
         val chipScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setPadding(dp(12), dp(10), dp(12), dp(8))
+            setPadding(dp(16), dp(2), dp(16), dp(2))
             clipToPadding = false
         }
-        val chipTrack = LinearLayout(this).apply {
+        chipContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = surfaceDrawable(Palette.RAISED, Radii.CONTROL, Palette.HAIRLINE)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
         }
-        chipContainer = chipTrack
-        chipScroll.addView(chipTrack)
+        chipScroll.addView(chipContainer)
         col.addView(chipScroll)
 
-        libraryAdapter = PinGridAdapter(images, { client.baseUrl() }, { settings.showTitles }, { settings.dataSaver }) { pin ->
-            detailDialog.show(pin)
+        libraryAdapter = PinGridAdapter(
+            images = images,
+            baseUrlProvider = { client.baseUrl() },
+            showTitlesProvider = { settings.showTitles },
+            dataSaverProvider = { settings.dataSaver },
+            onPinLongClick = { pin -> handlePinLongClick(pin) },
+        ) { pin ->
+            openPinDetail(pin, libraryAdapter.currentPins())
         }
-        val grid = createMasonryGrid(libraryAdapter)
+        libraryGrid = createMasonryGrid(libraryAdapter)
 
         libraryEmpty = TextView(this).apply {
             text = "No pins yet. Pull down to sync."
@@ -404,7 +615,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val holder = FrameLayout(this).apply {
-            addView(grid)
+            addView(libraryGrid)
             addView(libraryEmpty)
         }
 
@@ -420,14 +631,53 @@ class MainActivity : AppCompatActivity() {
         }
 
         val (header, countMeta) = buildTopHeader("Explore", "Ideas")
+        exploreHeader = header
         exploreCountMeta = countMeta
         col.addView(header)
         col.addView(hairlineDivider())
 
-        exploreAdapter = PinGridAdapter(images, { client.baseUrl() }, { settings.showTitles }, { settings.dataSaver }) { pin ->
-            detailDialog.show(pin)
+        val controlsWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(4))
         }
-        val grid = createMasonryGrid(exploreAdapter) {
+        val (modeSegment, _) = segmentedControl(listOf("Ideas", "Explore"), 0) { index ->
+            val next = if (index == 0) ExploreMode.IDEAS else ExploreMode.EXPLORE
+            if (next != exploreMode) {
+                exploreMode = next
+                exploreTopicScroll.visibility = if (exploreMode == ExploreMode.EXPLORE) View.VISIBLE else View.GONE
+                loadExplore(reset = true)
+            }
+        }
+        controlsWrap.addView(
+            modeSegment,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+        col.addView(controlsWrap)
+
+        exploreTopicScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(dp(16), dp(2), dp(16), dp(2))
+            clipToPadding = false
+            visibility = View.GONE
+        }
+        exploreTopicContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        exploreTopicScroll.addView(exploreTopicContainer)
+        col.addView(exploreTopicScroll)
+        rebuildExploreTopics()
+
+        exploreAdapter = PinGridAdapter(
+            images = images,
+            baseUrlProvider = { client.baseUrl() },
+            showTitlesProvider = { settings.showTitles },
+            dataSaverProvider = { settings.dataSaver },
+            onPinLongClick = { pin -> handlePinLongClick(pin) },
+        ) { pin ->
+            openPinDetail(pin, exploreAdapter.currentPins())
+        }
+        exploreGrid = createMasonryGrid(exploreAdapter) {
             if (!exploreLoading && exploreBookmark != null) {
                 loadExplore(reset = false)
             }
@@ -442,7 +692,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val holder = FrameLayout(this).apply {
-            addView(grid)
+            addView(exploreGrid)
             addView(exploreEmpty)
         }
 
@@ -457,42 +707,107 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Palette.CANVAS)
         }
 
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val chrome = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Palette.PAGE)
             setPadding(dp(16), dp(10), dp(16), dp(10))
         }
+        searchChrome = chrome
+
+        val searchBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = surfaceDrawable(Palette.SURFACE, Radii.CONTROL, Palette.HAIRLINE)
+            minimumHeight = dp(48)
+        }
+        val searchIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_search)
+            setColorFilter(Palette.MUTED)
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                marginStart = dp(12)
+                marginEnd = dp(8)
+            }
+        }
         searchInput = EditText(this).apply {
-            hint = "Search pins..."
-            styleSearchInput(this)
+            hint = "Search Pinterest or your pins..."
+            setTextColor(Palette.TEXT)
+            setHintTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL
+            background = null
+            setPadding(0, dp(10), dp(4), dp(10))
+            minHeight = dp(48)
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setSingleLine(true)
+            setOnFocusChangeListener { _, hasFocus ->
+                val border = if (hasFocus) Palette.INDICATOR else Palette.HAIRLINE
+                searchBox.background = surfaceDrawable(Palette.SURFACE, Radii.CONTROL, border)
+            }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    runSearch(text.toString(), reset = true)
+                    val q = text.toString().trim()
+                    if (q.isNotEmpty()) {
+                        searchDebounceJob?.cancel()
+                        settings.addRecentSearch(q)
+                        rebuildRecentSearches()
+                        runSearch(q, reset = true)
+                    }
                     hideKeyboard(this)
                     true
                 } else {
                     false
                 }
             }
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    onSearchTextChanged(s?.toString().orEmpty())
+                }
+            })
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        searchClearBtn = headerIconButton(R.drawable.ic_close, "Clear search", Palette.MUTED) {
+            clearSearchState()
+        }.apply {
+            visibility = View.GONE
+        }
+        searchBox.addView(searchIcon)
+        searchBox.addView(searchInput)
+        searchBox.addView(searchClearBtn)
+        chrome.addView(searchBox)
+
+        val (scopeToggle, _) = segmentedControl(listOf("Pinterest", "Your pins"), 0) { index ->
+            val next = if (index == 0) SearchScope.PINTEREST else SearchScope.LIBRARY
+            if (next != searchScope) {
+                searchScope = next
+                client.cancelSearch()
+                searchDebounceJob?.cancel()
+                val q = searchInput.text.toString().trim()
+                if (q.isNotEmpty()) {
+                    runSearch(q, reset = true)
+                } else {
+                    updateSearchIdleState()
+                }
             }
         }
-        val goButton = primaryButton("Go") {
-            runSearch(searchInput.text.toString(), reset = true)
-            hideKeyboard(searchInput)
-        }
-        bar.addView(searchInput)
-        bar.addView(goButton)
-        col.addView(bar)
+        chrome.addView(
+            scopeToggle,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            },
+        )
+
+        col.addView(chrome)
         col.addView(hairlineDivider())
 
+        searchRecentSection = buildRecentSearchesSection()
+        col.addView(searchRecentSection)
+
         searchStatus = TextView(this).apply {
-            text = "Type a query to search Pinterest & ideas."
+            text = "Search Pinterest or your saved pins."
             setTextColor(Palette.MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             fontFeatureSettings = "tnum"
@@ -500,16 +815,79 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(searchStatus)
 
-        searchAdapter = PinGridAdapter(images, { client.baseUrl() }, { settings.showTitles }, { settings.dataSaver }) { pin ->
-            detailDialog.show(pin)
+        searchAdapter = PinGridAdapter(
+            images = images,
+            baseUrlProvider = { client.baseUrl() },
+            showTitlesProvider = { settings.showTitles },
+            dataSaverProvider = { settings.dataSaver },
+            onPinLongClick = { pin -> handlePinLongClick(pin) },
+        ) { pin ->
+            openPinDetail(pin, searchAdapter.currentPins())
         }
-        val grid = createMasonryGrid(searchAdapter) {
-            if (!searchLoading && searchBookmark != null && searchQuery.isNotBlank()) {
-                runSearch(searchQuery, reset = false)
+        searchGrid = createMasonryGrid(
+            adapter = searchAdapter,
+            onNearBottom = {
+                if (searchScope == SearchScope.PINTEREST && !searchLoading && searchBookmark != null && searchQuery.isNotBlank()) {
+                    runSearch(searchQuery, reset = false)
+                }
+            },
+            onScrollDrag = { hideKeyboard(searchInput) },
+        )
+        col.addView(searchGrid, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        rebuildRecentSearches()
+        return col
+    }
+
+    private fun buildRecentSearchesSection(): LinearLayout {
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(16), dp(6), dp(16), dp(2))
+        }
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val label = TextView(this).apply {
+            text = "RECENT SEARCHES"
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.06f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clearAll = TextView(this).apply {
+            text = "Clear all"
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            minHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                settings.clearRecentSearches()
+                rebuildRecentSearches()
             }
         }
-        col.addView(grid, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        return col
+        headerRow.addView(label)
+        headerRow.addView(clearAll)
+        section.addView(headerRow)
+
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+        }
+        searchRecentChips = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        chipScroll.addView(searchRecentChips)
+        section.addView(chipScroll)
+        return section
     }
 
     private fun buildSettingsPane(): View {
@@ -518,7 +896,8 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Palette.CANVAS)
         }
 
-        val (topRow, connLabel) = buildTopHeader("Settings", "Connected")
+        val (topRow, connLabel) = buildTopHeader("Settings", "Checking...")
+        settingsHeader = topRow
         settingsConnLabel = connLabel
         root.addView(topRow)
         root.addView(hairlineDivider())
@@ -537,35 +916,133 @@ class MainActivity : AppCompatActivity() {
         col.addView(serverHeader)
 
         val serverPanel = panelContainer(paddingDp = 12)
+        val primaryLabel = TextView(this).apply {
+            text = "Primary URL"
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
         settingsServerInput = EditText(this).apply {
             hint = getString(R.string.server_hint)
             styleField(this)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine(true)
         }
-        val saveServerBtn = primaryButton("Save & Connect") {
-            attemptConnect(settingsServerInput.text.toString(), fromSettings = true)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(10)
-            }
+        val fallbackLabel = TextView(this).apply {
+            text = "Fallback URL (optional, LAN / Tailscale)"
+            includeFontPadding = false
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(2), dp(10), dp(2), dp(6))
         }
+        settingsFallbackInput = EditText(this).apply {
+            hint = "http://192.168.1.10:4321"
+            styleField(this)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        val serverActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val saveServerBtn = primaryButton("Save & Connect") {
+            val fallback = normalizeServerUrl(settingsFallbackInput.text.toString())
+            settings.secondaryServerUrl = fallback
+            client.secondaryBaseUrl = fallback.ifBlank { null }
+            attemptConnect(settingsServerInput.text.toString(), fromSettings = true)
+        }
+        val syncPinterestBtn = secondaryButton("Sync Pinterest") {
+            triggerPinterestSync()
+        }
+        serverActions.addView(saveServerBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        serverActions.addView(syncPinterestBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
         settingsStatusText = TextView(this).apply {
             setTextColor(Palette.MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             visibility = View.GONE
             setPadding(dp(2), dp(10), dp(2), 0)
         }
+        serverPanel.addView(primaryLabel)
         serverPanel.addView(settingsServerInput)
-        serverPanel.addView(saveServerBtn)
+        serverPanel.addView(fallbackLabel)
+        serverPanel.addView(settingsFallbackInput)
+        serverPanel.addView(serverActions)
         serverPanel.addView(settingsStatusText)
         col.addView(serverPanel)
 
-        val (statsHeader, _) = sectionHeader("Data Saver & Cache", "150 MB cap")
-        col.addView(statsHeader)
+        val (prefsHeader, _) = sectionHeader("Preferences", "Local")
+        col.addView(prefsHeader)
+
+        val prefsPanel = panelContainer(paddingDp = 0)
+        prefsPanel.addView(
+            toggleRow(
+                "Data saver thumbnails",
+                "Use 236px grid tiles to save mobile data",
+                settings.dataSaver,
+            ) { enabled ->
+                settings.dataSaver = enabled
+                libraryAdapter.notifyDataSetChanged()
+                exploreAdapter.notifyDataSetChanged()
+                searchAdapter.notifyDataSetChanged()
+            },
+        )
+        prefsPanel.addView(hairlineDivider(insetDp = 14))
+        prefsPanel.addView(
+            toggleRow(
+                "Show pin titles",
+                "Display captions under masonry tiles",
+                settings.showTitles,
+            ) { enabled ->
+                settings.showTitles = enabled
+                libraryAdapter.notifyDataSetChanged()
+                exploreAdapter.notifyDataSetChanged()
+                searchAdapter.notifyDataSetChanged()
+            },
+        )
+        col.addView(prefsPanel)
+
+        val (diagHeader, _) = sectionHeader("Storage & Diagnostics", "150 MB cap")
+        col.addView(diagHeader)
+
+        val diagPanel = panelContainer(paddingDp = 0)
+        val diagToggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+        }
+        val diagTitle = TextView(this).apply {
+            text = "Cache & Diagnostics"
+            includeFontPadding = false
+            setTextColor(Palette.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        diagnosticsChevron = ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron_down)
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16))
+        }
+        diagToggleRow.addView(diagTitle)
+        diagToggleRow.addView(diagnosticsChevron)
+        diagPanel.addView(diagToggleRow)
+
+        diagnosticsBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val diagDivider = hairlineDivider(insetDp = 14).apply {
+            visibility = View.GONE
+        }
+        diagPanel.addView(diagDivider)
 
         val (hitTile, hitVal) = metricTile("Cache hit rate")
         val (transferTile, transferVal) = metricTile("Session data")
@@ -591,9 +1068,6 @@ class MainActivity : AppCompatActivity() {
             })
             addView(diskTile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
-        col.addView(row1)
-        col.addView(row2)
-
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
@@ -610,38 +1084,23 @@ class MainActivity : AppCompatActivity() {
             marginEnd = dp(8)
         })
         btnRow.addView(clearCacheBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        col.addView(btnRow)
 
-        val (prefsHeader, _) = sectionHeader("Preferences", "Local")
-        col.addView(prefsHeader)
+        diagnosticsBody.addView(row1)
+        diagnosticsBody.addView(row2)
+        diagnosticsBody.addView(btnRow)
+        diagPanel.addView(diagnosticsBody)
+        col.addView(diagPanel)
 
-        val prefsPanel = panelContainer(paddingDp = 0)
-        prefsPanel.addView(
-            toggleRow(
-                "Data saver thumbnails",
-                "Request compact WebP tiles on grid views",
-                settings.dataSaver,
-            ) { enabled ->
-                settings.dataSaver = enabled
-                libraryAdapter.notifyDataSetChanged()
-                exploreAdapter.notifyDataSetChanged()
-                searchAdapter.notifyDataSetChanged()
-            },
-        )
-        prefsPanel.addView(hairlineDivider(insetDp = 14))
-        prefsPanel.addView(
-            toggleRow(
-                "Show pin titles",
-                "Display captions under masonry tiles",
-                settings.showTitles,
-            ) { enabled ->
-                settings.showTitles = enabled
-                libraryAdapter.notifyDataSetChanged()
-                exploreAdapter.notifyDataSetChanged()
-                searchAdapter.notifyDataSetChanged()
-            },
-        )
-        col.addView(prefsPanel)
+        diagToggleRow.setOnClickListener {
+            diagnosticsExpanded = !diagnosticsExpanded
+            val vis = if (diagnosticsExpanded) View.VISIBLE else View.GONE
+            diagDivider.visibility = vis
+            diagnosticsBody.visibility = vis
+            diagnosticsChevron.animate().rotation(if (diagnosticsExpanded) 180f else 0f).setDuration(150L).start()
+            if (diagnosticsExpanded) {
+                updateStatsView()
+            }
+        }
 
         scroll.addView(col)
         root.addView(scroll)
@@ -674,10 +1133,11 @@ class MainActivity : AppCompatActivity() {
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(6), dp(7), dp(6), dp(7))
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                minimumHeight = dp(48)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { selectTab(tab) }
+                setOnClickListener { onTabTapped(tab) }
                 addView(icon)
                 addView(label)
             }
@@ -707,6 +1167,7 @@ class MainActivity : AppCompatActivity() {
     private fun createMasonryGrid(
         adapter: PinGridAdapter,
         onNearBottom: (() -> Unit)? = null,
+        onScrollDrag: (() -> Unit)? = null,
     ): RecyclerView {
         val lm = StaggeredGridLayoutManager(2, StaggeredGridLayoutManager.VERTICAL).apply {
             gapStrategy = StaggeredGridLayoutManager.GAP_HANDLING_MOVE_ITEMS_BETWEEN_SPANS
@@ -717,10 +1178,16 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(7), dp(2), dp(7), dp(12))
             clipToPadding = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            if (onNearBottom != null) {
+            if (onNearBottom != null || onScrollDrag != null) {
                 addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                    override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                        if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                            onScrollDrag?.invoke()
+                        }
+                    }
+
                     override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                        if (dy <= 0) return
+                        if (onNearBottom == null || dy <= 0) return
                         val last = lm.findLastVisibleItemPositions(null).maxOrNull() ?: 0
                         if (last >= adapter.itemCount - 8) {
                             onNearBottom()
@@ -741,19 +1208,66 @@ class MainActivity : AppCompatActivity() {
         connectView.visibility = View.GONE
         mainView.visibility = View.VISIBLE
         settingsServerInput.setText(settings.serverUrl)
-        settingsServerMeta.text = hostOf(settings.serverUrl)
-        selectTab(currentTab)
+        settingsFallbackInput.setText(settings.secondaryServerUrl)
+        settingsServerMeta.text = hostOf(client.baseUrl())
+        selectTab(Tab.LIBRARY)
 
-        val cached = client.readCachedLibrary()
-        if (cached != null) {
-            applyLibrary(cached)
+        client.readCachedLibrary()?.let { cached -> applyLibrary(cached) }
+        client.readCachedIdeas()?.let { cached ->
+            exploreAdapter.submitList(cached.pins)
+            exploreCountMeta.text = "${cached.pins.size} ideas"
+            exploreEmpty.visibility = if (cached.pins.isEmpty()) View.VISIBLE else View.GONE
         }
+
+        checkServerHealthAndRefresh(refreshIfBack = false)
         refreshLibrary(force = false)
 
         pendingShareIntent?.let { intent ->
             pendingShareIntent = null
             shareSheet.handleIntent(intent)
         }
+    }
+
+    private fun wireBackNavigation() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    when {
+                        connectView.visibility == View.VISIBLE -> {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                        }
+                        currentTab == Tab.SEARCH && (searchQuery.isNotBlank() || searchInput.text.isNotBlank()) -> {
+                            clearSearchState()
+                        }
+                        currentTab == Tab.LIBRARY && currentFilter != LibraryFilter.All -> {
+                            currentFilter = LibraryFilter.All
+                            applyLibrary(library)
+                        }
+                        currentTab != Tab.LIBRARY -> selectTab(Tab.LIBRARY)
+                        else -> {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun onTabTapped(tab: Tab) {
+        if (tab == currentTab) {
+            val target = when (tab) {
+                Tab.LIBRARY -> libraryGrid
+                Tab.EXPLORE -> exploreGrid
+                Tab.SEARCH -> searchGrid
+                Tab.SETTINGS -> null
+            }
+            target?.smoothScrollToPosition(0)
+            return
+        }
+        selectTab(tab)
     }
 
     private fun selectTab(tab: Tab) {
@@ -766,7 +1280,7 @@ class MainActivity : AppCompatActivity() {
         for ((itemTab, views) in tabItems) {
             val active = itemTab == tab
             views.container.background = if (active) {
-                interactiveDrawable(Palette.SURFACE, Radii.CONTROL)
+                interactiveDrawable(Palette.RAISED, Radii.CONTROL)
             } else {
                 interactiveDrawable(Color.TRANSPARENT, Radii.CONTROL)
             }
@@ -785,7 +1299,280 @@ class MainActivity : AppCompatActivity() {
         }
         if (tab == Tab.SETTINGS) {
             updateStatsView()
+            checkServerHealthAndRefresh(refreshIfBack = false)
         }
+    }
+
+    private fun openPinDetail(pin: Pin, feed: List<Pin>) {
+        val index = feed.indexOfFirst { it.id == pin.id }
+        detailDialog.show(pin, feed, index)
+    }
+
+    private fun openLibraryAddSheet() {
+        showActionSheet(
+            title = "Add to library",
+            items = listOf(
+                R.drawable.ic_plus to "Upload photo",
+                R.drawable.ic_link to "Import from URL",
+                R.drawable.ic_folder to "New folder",
+            ),
+        ) { which ->
+            when (which) {
+                0 -> pickImageLauncher.launch("image/*")
+                1 -> promptImportUrl()
+                2 -> promptCreateFolder()
+            }
+        }
+    }
+
+    private fun promptImportUrl() {
+        showTextInputDialog(
+            title = "Import from URL",
+            hint = "https://pinterest.com/pin/...",
+            confirmLabel = "Import",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+        ) { url ->
+            shareSheet.importUrlWithFolderPicker(url)
+        }
+    }
+
+    private fun promptCreateFolder() {
+        showTextInputDialog(
+            title = "New folder",
+            hint = "Folder name",
+            confirmLabel = "Create",
+        ) { name ->
+            val folders = library.folders
+            if (folders.isEmpty()) {
+                createFolderRequest(name, null)
+            } else {
+                val labels = listOf("None (top-level)") + orderedFolderItems(library).map { it.first }
+                val ordered = orderedFolderItems(library)
+                showChoiceDialog("Parent folder", labels) { which ->
+                    val parentId = if (which == 0) null else ordered[which - 1].second.id
+                    createFolderRequest(name, parentId)
+                }
+            }
+        }
+    }
+
+    private fun createFolderRequest(name: String, parentId: String?) {
+        scope.launch {
+            client.createFolder(name, parentId).onSuccess { folder ->
+                Toast.makeText(this@MainActivity, "Created ${folder.name}", Toast.LENGTH_SHORT).show()
+                refreshLibrary(force = true)
+            }.onFailure { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Could not create folder", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun openFolderActions(folder: Folder) {
+        showActionSheet(
+            title = folder.name,
+            items = listOf(
+                R.drawable.ic_folder to "Rename folder",
+                R.drawable.ic_trash to "Delete folder",
+            ),
+        ) { which ->
+            when (which) {
+                0 -> showTextInputDialog(
+                    title = "Rename folder",
+                    hint = "Folder name",
+                    initialValue = folder.name,
+                    confirmLabel = "Rename",
+                ) { nextName ->
+                    scope.launch {
+                        client.renameFolder(folder.id, nextName).onSuccess {
+                            Toast.makeText(this@MainActivity, "Renamed to $nextName", Toast.LENGTH_SHORT).show()
+                            refreshLibrary(force = true)
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Rename failed", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                1 -> showConfirmDialog(
+                    title = "Delete folder",
+                    message = "Delete \"${folder.name}\"? Pins inside will be removed from this folder.",
+                    confirmLabel = "Delete",
+                ) {
+                    scope.launch {
+                        client.deleteFolder(folder.id).onSuccess {
+                            val active = currentFilter
+                            if (active is LibraryFilter.ByFolder && active.folderId == folder.id) {
+                                currentFilter = LibraryFilter.All
+                            }
+                            Toast.makeText(this@MainActivity, "Deleted ${folder.name}", Toast.LENGTH_SHORT).show()
+                            refreshLibrary(force = true)
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Delete failed", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handlePinLongClick(pin: Pin) {
+        val savedFolders = library.pins[pin.id]?.folderIds.orEmpty()
+        val saved = savedFolders.isNotEmpty()
+        showPinQuickSheet(pin, saved) { action ->
+            when (action) {
+                PinQuickAction.SAVE_OR_FOLDERS -> openPinFolderPicker(pin, savedFolders)
+                PinQuickAction.DOWNLOAD -> downloadPin(pin)
+                PinQuickAction.SHARE -> {
+                    val url = pin.link?.ifBlank { null } ?: pin.fullUrl(client.baseUrl())
+                    sharePinUrl(this, url, pin.title)
+                }
+                PinQuickAction.COPY_LINK -> {
+                    val url = pin.link?.ifBlank { null } ?: pin.fullUrl(client.baseUrl())
+                    copyToClipboard(this, "Pin link", url)
+                    Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+                }
+                PinQuickAction.OPEN_IN_BROWSER -> {
+                    val url = pin.link?.ifBlank { null } ?: pin.fullUrl(client.baseUrl())
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                }
+                PinQuickAction.REMOVE -> removePinWithUndo(pin, savedFolders)
+            }
+        }
+    }
+
+    private fun openPinFolderPicker(pin: Pin, currentFolders: List<String>) {
+        val existing = currentFolders.toSet()
+        showMultiFolderDialog(
+            title = if (existing.isEmpty()) "Save to folders" else "Manage folders",
+            folders = library.folders,
+            initialSelected = existing,
+            onCreateFolder = {
+                showTextInputDialog("New folder", "Folder name", confirmLabel = "Create") { name ->
+                    scope.launch {
+                        client.createFolder(name).onSuccess { created ->
+                            client.addPinToFolder(pin, created.id).onSuccess {
+                                Toast.makeText(this@MainActivity, "Saved to ${created.name}", Toast.LENGTH_SHORT).show()
+                                refreshLibrary(force = true)
+                            }.onFailure { err ->
+                                Toast.makeText(this@MainActivity, err.message ?: "Save failed", Toast.LENGTH_SHORT).show()
+                            }
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Could not create folder", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            },
+            onApply = { chosen ->
+                val toAdd = chosen - existing
+                val toRemove = existing - chosen
+                if (toAdd.isEmpty() && toRemove.isEmpty()) return@showMultiFolderDialog
+                scope.launch {
+                    var failed: Throwable? = null
+                    for (fid in toAdd) {
+                        client.addPinToFolder(pin, fid).onFailure { failed = it }
+                    }
+                    for (fid in toRemove) {
+                        client.removePinFromFolder(pin.id, fid).onFailure { failed = it }
+                    }
+                    if (failed != null) {
+                        Toast.makeText(this@MainActivity, failed?.message ?: "Update failed", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (chosen.isEmpty()) "Removed from folders" else "Updated folders",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        refreshLibrary(force = true)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun downloadPin(pin: Pin) {
+        Toast.makeText(this, "Saving to gallery...", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            val bitmap = images.fetchBitmap(pin.fullUrl(client.baseUrl()))
+            if (bitmap == null) {
+                Toast.makeText(this@MainActivity, "Could not load image", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val saved = withContext(Dispatchers.IO) {
+                saveBitmapToGallery(this@MainActivity, bitmap, pin.title)
+            }
+            saved.onSuccess {
+                Toast.makeText(this@MainActivity, "Saved to Pictures/Pinit", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Save failed", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun removePinWithUndo(pin: Pin, folderIds: List<String>) {
+        if (folderIds.isEmpty()) return
+        hiddenPinIds.add(pin.id)
+        applyLibrary(library)
+        showUndoSnackbar(
+            host = rootFrame,
+            message = "Removed from library",
+            bottomMarginDp = 76,
+            onUndo = {
+                hiddenPinIds.remove(pin.id)
+                applyLibrary(library)
+            },
+            onCommit = {
+                scope.launch {
+                    for (fid in folderIds) {
+                        client.removePinFromFolder(pin.id, fid)
+                    }
+                    hiddenPinIds.remove(pin.id)
+                    refreshLibrary(force = true)
+                }
+            },
+        )
+    }
+
+    private fun triggerPinterestSync() {
+        Toast.makeText(this, "Syncing Pinterest...", Toast.LENGTH_SHORT).show()
+        scope.launch {
+            client.triggerSync().onSuccess {
+                markReachable(true)
+                Toast.makeText(this@MainActivity, "Pinterest sync started", Toast.LENGTH_SHORT).show()
+                refreshLibrary(force = true)
+            }.onFailure { err ->
+                markReachable(false)
+                Toast.makeText(this@MainActivity, err.message ?: "Sync failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun checkServerHealthAndRefresh(refreshIfBack: Boolean) {
+        scope.launch {
+            val healthy = client.checkHealth()
+            serverReachable = healthy
+            updateConnectivityUi()
+            if (healthy) {
+                settingsServerMeta.text = hostOf(client.baseUrl())
+                if (refreshIfBack) {
+                    refreshLibrary(force = false)
+                }
+            }
+        }
+    }
+
+    private fun markReachable(reachable: Boolean) {
+        serverReachable = reachable
+        updateConnectivityUi()
+    }
+
+    private fun updateConnectivityUi() {
+        val online = networkOnline && serverReachable
+        offlineBanner.visibility = if (online || settings.serverUrl.isBlank()) View.GONE else View.VISIBLE
+        applyEdgeInsets()
+        offlineBannerText.text = if (!networkOnline) {
+            "No internet connection · Showing cached data"
+        } else {
+            "Server unreachable · Showing cached data"
+        }
+        settingsConnLabel.text = if (online) "Connected" else "Offline"
     }
 
     private fun attemptConnect(rawUrl: String, fromSettings: Boolean) {
@@ -803,9 +1590,9 @@ class MainActivity : AppCompatActivity() {
                 settings.serverUrl = url
                 settings.clearSyncState()
                 connectButton.isEnabled = true
+                markReachable(true)
                 if (fromSettings) {
                     settingsServerMeta.text = hostOf(url)
-                    settingsConnLabel.text = "Connected"
                     showConnectStatus("Connected to $url", fromSettings = true)
                     refreshLibrary(force = true)
                 } else {
@@ -815,7 +1602,7 @@ class MainActivity : AppCompatActivity() {
             }.onFailure { err ->
                 connectButton.isEnabled = true
                 if (fromSettings) {
-                    settingsConnLabel.text = "Offline"
+                    markReachable(false)
                 }
                 showConnectStatus(err.message ?: "Could not reach server", fromSettings)
             }
@@ -836,10 +1623,12 @@ class MainActivity : AppCompatActivity() {
         libraryRefresh.isRefreshing = true
         scope.launch {
             client.syncLibrary(force).onSuccess { fetch ->
+                markReachable(true)
                 applyLibrary(fetch.library)
                 libraryRefresh.isRefreshing = false
                 logStats(if (fetch.fromCache) "library_cache" else "library_network")
             }.onFailure { err ->
+                markReachable(false)
                 libraryRefresh.isRefreshing = false
                 Toast.makeText(this@MainActivity, err.message ?: "Sync failed", Toast.LENGTH_SHORT).show()
             }
@@ -849,7 +1638,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyLibrary(next: Library) {
         library = next
         rebuildChips()
-        val pins = library.pinsForFilter(currentFilter)
+        val pins = library.pinsForFilter(currentFilter).filterNot { it.id in hiddenPinIds }
         libraryCountMeta.text = "${pins.size} pins"
         libraryAdapter.submitList(pins)
         libraryEmpty.visibility = if (pins.isEmpty()) View.VISIBLE else View.GONE
@@ -857,66 +1646,174 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildChips() {
         chipContainer.removeAllViews()
-        val filters = buildList<Pair<String, LibraryFilter>> {
-            add("All (${library.pins.size})" to LibraryFilter.All)
-            for (folder in library.folders) {
-                val count = library.folderPins[folder.id]?.size ?: 0
-                add("${folder.name} ($count)" to LibraryFilter.ByFolder(folder.id, folder.name))
+        val orderedFolders = orderedFolderItems(library)
+
+        addFilterPill("All", LibraryFilter.All)
+        for ((label, folder) in orderedFolders) {
+            addFilterPill(label, LibraryFilter.ByFolder(folder.id, folder.name), folder)
+        }
+        if (orderedFolders.isNotEmpty() && library.boards.isNotEmpty()) {
+            val sep = View(this).apply {
+                setBackgroundColor(Palette.HAIRLINE)
+                layoutParams = LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), dp(18)).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(10)
+                }
             }
-            for (board in library.boards) {
-                val count = library.boardPins[board.id]?.size ?: 0
-                add("${board.name} ($count)" to LibraryFilter.ByBoard(board.id, board.name))
+            chipContainer.addView(sep)
+        }
+        for (board in library.boards) {
+            addFilterPill(board.name, LibraryFilter.ByBoard(board.id, board.name))
+        }
+    }
+
+    private fun orderedFolderItems(lib: Library): List<Pair<String, Folder>> {
+        val byParent = lib.folders.groupBy { it.parentId }
+        val result = mutableListOf<Pair<String, Folder>>()
+        fun visit(parentId: String?, prefix: String) {
+            val children = byParent[parentId].orEmpty()
+            for (folder in children) {
+                val label = if (prefix.isEmpty()) folder.name else "$prefix / ${folder.name}"
+                result.add(label to folder)
+                visit(folder.id, label)
             }
         }
+        visit(null, "")
+        val visitedIds = result.mapTo(HashSet(result.size)) { it.second.id }
+        for (folder in lib.folders) {
+            if (folder.id !in visitedIds) {
+                result.add(folder.name to folder)
+            }
+        }
+        return result
+    }
 
-        for ((label, filter) in filters) {
-            val selected = filter == currentFilter
-            val chip = TextView(this).apply {
-                text = label
+    private fun addFilterPill(label: String, filter: LibraryFilter, folder: Folder? = null) {
+        val selected = filter == currentFilter
+        val pill = TextView(this).apply {
+            text = label
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(if (selected) Palette.TEXT else Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
+            background = interactiveDrawable(
+                if (selected) Palette.SELECTED else Palette.SURFACE,
+                Radii.CONTROL,
+            )
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            minHeight = dp(32)
+        }
+        val touchWrap = FrameLayout(this).apply {
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            addView(
+                pill,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                },
+            )
+            setOnClickListener {
+                currentFilter = filter
+                applyLibrary(library)
+            }
+            if (folder != null) {
+                setOnLongClickListener {
+                    it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    openFolderActions(folder)
+                    true
+                }
+            }
+        }
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            marginEnd = dp(8)
+        }
+        chipContainer.addView(touchWrap, lp)
+    }
+
+    private fun rebuildExploreTopics() {
+        exploreTopicContainer.removeAllViews()
+        for (topic in EXPLORE_TOPICS) {
+            val selected = topic == exploreTopic
+            val pill = TextView(this).apply {
+                text = topic.label
                 includeFontPadding = false
                 gravity = Gravity.CENTER
                 setTextColor(if (selected) Palette.TEXT else Palette.MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 typeface = if (selected) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
-                fontFeatureSettings = "tnum"
-                background = if (selected) {
-                    interactiveDrawable(Palette.SELECTED, Radii.INNER)
-                } else {
-                    interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
-                }
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                minHeight = dp(28)
+                background = interactiveDrawable(
+                    if (selected) Palette.SELECTED else Palette.SURFACE,
+                    Radii.CONTROL,
+                )
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                minHeight = dp(32)
+            }
+            val touchWrap = FrameLayout(this).apply {
+                minimumHeight = dp(48)
                 isClickable = true
                 isFocusable = true
+                addView(
+                    pill,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                    },
+                )
                 setOnClickListener {
-                    currentFilter = filter
-                    applyLibrary(library)
+                    if (exploreTopic != topic) {
+                        exploreTopic = topic
+                        rebuildExploreTopics()
+                        loadExplore(reset = true)
+                    }
                 }
             }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                marginEnd = dp(2)
-            }
-            chipContainer.addView(chip, lp)
+            exploreTopicContainer.addView(
+                touchWrap,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginEnd = dp(8)
+                },
+            )
         }
     }
 
     private fun loadExplore(reset: Boolean) {
-        if (exploreLoading) return
+        if (exploreLoading && !reset) return
         exploreLoading = true
         if (reset) {
             exploreBookmark = null
             exploreRefresh.isRefreshing = true
+            exploreAdapter.setLoadingMore(false)
+        } else {
+            exploreAdapter.setLoadingMore(true)
         }
+        val targetMode = exploreMode
+        val targetTopic = exploreTopic
         scope.launch {
-            val result = client.ideas(exploreBookmark).recoverCatching {
-                client.explore(exploreBookmark).getOrThrow()
+            val result = when (targetMode) {
+                ExploreMode.IDEAS -> client.fetchIdeas(exploreBookmark).recoverCatching {
+                    client.fetchExplore(null, exploreBookmark).getOrThrow()
+                }
+                ExploreMode.EXPLORE -> client.fetchExplore(targetTopic.category, exploreBookmark)
             }
+            if (targetMode != exploreMode || targetTopic != exploreTopic) return@launch
             exploreLoading = false
             exploreRefresh.isRefreshing = false
+            exploreAdapter.setLoadingMore(false)
             result.onSuccess { page ->
+                markReachable(true)
                 exploreLoaded = true
                 exploreBookmark = page.bookmark
                 if (reset) {
@@ -924,14 +1821,16 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     exploreAdapter.appendList(page.pins)
                 }
-                exploreCountMeta.text = "${exploreAdapter.itemCount} ideas"
-                exploreEmpty.visibility = if (exploreAdapter.itemCount == 0) View.VISIBLE else View.GONE
-                if (exploreAdapter.itemCount == 0) {
-                    exploreEmpty.text = "No ideas available right now."
+                val suffix = if (targetMode == ExploreMode.IDEAS) "ideas" else targetTopic.label
+                exploreCountMeta.text = "${exploreAdapter.currentPins().size} · $suffix"
+                exploreEmpty.visibility = if (exploreAdapter.currentPins().isEmpty()) View.VISIBLE else View.GONE
+                if (exploreAdapter.currentPins().isEmpty()) {
+                    exploreEmpty.text = "No pins available right now."
                 }
                 logStats("explore")
             }.onFailure { err ->
-                if (exploreAdapter.itemCount == 0) {
+                markReachable(false)
+                if (exploreAdapter.currentPins().isEmpty()) {
                     exploreEmpty.visibility = View.VISIBLE
                     exploreEmpty.text = err.message ?: "Could not load explore feed"
                 }
@@ -939,28 +1838,182 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun onSearchTextChanged(raw: String) {
+        val trimmed = raw.trim()
+        searchClearBtn.visibility = if (raw.isEmpty()) View.GONE else View.VISIBLE
+        searchDebounceJob?.cancel()
+        if (trimmed.isEmpty()) {
+            client.cancelSearch()
+            searchQuery = ""
+            searchBookmark = null
+            searchLoading = false
+            searchAdapter.setLoadingMore(false)
+            searchAdapter.submitList(emptyList())
+            updateSearchIdleState()
+            return
+        }
+        searchRecentSection.visibility = View.GONE
+        if (searchScope == SearchScope.LIBRARY) {
+            runLocalLibrarySearch(trimmed)
+            return
+        }
+        searchDebounceJob = scope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
+            runSearch(trimmed, reset = true)
+        }
+    }
+
+    private fun clearSearchState() {
+        searchDebounceJob?.cancel()
+        client.cancelSearch()
+        searchQuery = ""
+        searchBookmark = null
+        searchLoading = false
+        searchAdapter.setLoadingMore(false)
+        searchInput.setText("")
+        searchAdapter.submitList(emptyList())
+        updateSearchIdleState()
+    }
+
+    private fun updateSearchIdleState() {
+        searchStatus.text = if (searchScope == SearchScope.PINTEREST) {
+            "Search Pinterest for new pins."
+        } else {
+            "Filter your ${library.pins.size} saved pins."
+        }
+        rebuildRecentSearches()
+    }
+
+    private fun rebuildRecentSearches() {
+        searchRecentChips.removeAllViews()
+        val recents = settings.recentSearches
+        val shouldShow = recents.isNotEmpty() && searchInput.text.isBlank()
+        searchRecentSection.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        if (!shouldShow) return
+
+        for (query in recents) {
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = surfaceDrawable(Palette.SURFACE, Radii.CONTROL, Palette.HAIRLINE)
+                minimumHeight = dp(34)
+                setPadding(dp(10), 0, dp(2), 0)
+            }
+            val label = TextView(this).apply {
+                text = query
+                includeFontPadding = false
+                gravity = Gravity.CENTER_VERTICAL
+                setTextColor(Palette.TEXT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(0, dp(6), dp(6), dp(6))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    searchInput.setText(query)
+                    searchInput.setSelection(query.length)
+                    settings.addRecentSearch(query)
+                    runSearch(query, reset = true)
+                    hideKeyboard(searchInput)
+                }
+            }
+            val removeBtn = ImageView(this).apply {
+                setImageResource(R.drawable.ic_close)
+                setColorFilter(Palette.MUTED)
+                contentDescription = "Remove $query"
+                background = interactiveDrawable(Color.TRANSPARENT, Radii.INNER)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    settings.removeRecentSearch(query)
+                    rebuildRecentSearches()
+                }
+            }
+            chip.addView(label)
+            chip.addView(removeBtn)
+
+            val wrap = FrameLayout(this).apply {
+                minimumHeight = dp(48)
+                addView(
+                    chip,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                    },
+                )
+            }
+            searchRecentChips.addView(
+                wrap,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginEnd = dp(8)
+                },
+            )
+        }
+    }
+
+    private fun runLocalLibrarySearch(query: String) {
+        searchQuery = query
+        searchBookmark = null
+        searchLoading = false
+        searchAdapter.setLoadingMore(false)
+        val needle = query.lowercase()
+        val folderNames = library.folders.associate { it.id to it.name.lowercase() }
+        val matches = library.pins.values
+            .filterNot { it.id in hiddenPinIds }
+            .filter { pin ->
+                pin.title.lowercase().contains(needle) ||
+                    (pin.link?.lowercase()?.contains(needle) == true) ||
+                    pin.folderIds.any { fid -> folderNames[fid]?.contains(needle) == true }
+            }
+            .sortedByDescending { it.savedAt }
+        searchAdapter.submitList(matches)
+        searchStatus.text = "${matches.size} saved pin(s) for \"$query\""
+    }
+
     private fun runSearch(rawQuery: String, reset: Boolean) {
         val q = rawQuery.trim()
-        if (q.isEmpty() || searchLoading) return
+        if (q.isEmpty()) return
+        searchRecentSection.visibility = View.GONE
+        if (searchScope == SearchScope.LIBRARY) {
+            runLocalLibrarySearch(q)
+            return
+        }
+        if (searchLoading && !reset) return
         searchLoading = true
         if (reset) {
+            client.cancelSearch()
             searchQuery = q
             searchBookmark = null
+            searchAdapter.setLoadingMore(false)
             searchStatus.text = "Searching \"$q\"..."
+        } else {
+            searchAdapter.setLoadingMore(true)
         }
         scope.launch {
             client.search(q, searchBookmark).onSuccess { page ->
+                if (searchQuery != q || searchScope != SearchScope.PINTEREST) return@onSuccess
+                markReachable(true)
                 searchLoading = false
+                searchAdapter.setLoadingMore(false)
                 searchBookmark = page.bookmark
                 if (reset) {
                     searchAdapter.submitList(page.pins)
                 } else {
                     searchAdapter.appendList(page.pins)
                 }
-                searchStatus.text = "${searchAdapter.itemCount} results for \"$q\""
+                searchStatus.text = "${searchAdapter.currentPins().size} results for \"$q\""
                 logStats("search")
             }.onFailure { err ->
+                if (searchQuery != q || searchScope != SearchScope.PINTEREST) return@onFailure
                 searchLoading = false
+                searchAdapter.setLoadingMore(false)
+                if (err.message?.contains("cancelled", ignoreCase = true) == true) return@onFailure
                 searchStatus.text = err.message ?: "Search failed"
             }
         }
@@ -972,7 +2025,7 @@ class MainActivity : AppCompatActivity() {
         metricTransfer.text = formatBytes(snap.networkBytes)
         metricSaved304.text = "${snap.notModifiedCount}"
         metricDiskCache.text = formatBytes(images.diskBytes())
-        settingsServerMeta.text = hostOf(settings.serverUrl)
+        settingsServerMeta.text = hostOf(client.baseUrl())
         logStats("settings_view")
     }
 

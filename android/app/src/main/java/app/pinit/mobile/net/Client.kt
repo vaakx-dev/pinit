@@ -1,6 +1,7 @@
 package app.pinit.mobile.net
 
 import android.content.Context
+import app.pinit.mobile.pin.Folder
 import app.pinit.mobile.pin.ImportResult
 import app.pinit.mobile.pin.Library
 import app.pinit.mobile.pin.Page
@@ -12,9 +13,13 @@ import app.pinit.mobile.pin.parsePage
 import app.pinit.mobile.pin.parsePin
 import app.pinit.mobile.pin.parseSyncStatus
 import app.pinit.mobile.settings.SettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Cache
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -22,6 +27,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
@@ -34,9 +40,14 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private const val HTTP_CACHE_BYTES = 25L * 1024L * 1024L
+private const val HEALTH_TIMEOUT_SECONDS = 4L
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+private val EMPTY_BODY: RequestBody = ByteArray(0).toRequestBody(null)
 
 data class LibraryFetch(
     val library: Library,
@@ -50,6 +61,10 @@ class PinitClient(
 ) {
     private val jsonCacheDir = File(context.filesDir, "pinit_json_cache").apply { mkdirs() }
     private val httpCacheDir = File(context.cacheDir, "pinit_http_cache")
+    private val activeSearchCall = AtomicReference<Call?>(null)
+
+    @Volatile
+    private var preferredBaseUrl: String? = null
 
     val http: OkHttpClient = OkHttpClient.Builder()
         .cache(Cache(httpCacheDir, HTTP_CACHE_BYTES))
@@ -60,7 +75,26 @@ class PinitClient(
         .addNetworkInterceptor(ByteCountingInterceptor(stats))
         .build()
 
-    fun baseUrl(): String = settings.serverUrl
+    private val healthHttp: OkHttpClient = http.newBuilder()
+        .connectTimeout(HEALTH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(HEALTH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    var secondaryBaseUrl: String?
+        get() = settings.secondaryServerUrl.ifBlank { null }
+        set(value) {
+            settings.secondaryServerUrl = value.orEmpty()
+        }
+
+    fun baseUrl(): String {
+        val primary = settings.serverUrl
+        val secondary = settings.secondaryServerUrl
+        val preferred = preferredBaseUrl
+        if (preferred != null && (preferred == primary || preferred == secondary)) {
+            return preferred
+        }
+        return primary.ifBlank { secondary }
+    }
 
     fun readCachedLibrary(): Library? {
         val file = File(jsonCacheDir, "library.json")
@@ -74,106 +108,149 @@ class PinitClient(
         return runCatching { parsePage(file.readText()) }.getOrNull()
     }
 
-    suspend fun checkServer(url: String): Result<SyncStatus> = withContext(Dispatchers.IO) {
-        runCatching {
-            val clean = url.trim().trimEnd('/')
-            val request = Request.Builder().url("$clean/api/sync").get().build()
-            http.newCall(request).execute().use { response ->
+    suspend fun checkServer(url: String): Result<SyncStatus> = runNetwork {
+        val clean = url.trim().trimEnd('/')
+        val request = Request.Builder().url("$clean/api/sync").get().build()
+        execute(request) { response ->
+            requireSuccess(response)
+            stats.recordNetworkFetch()
+            parseSyncStatus(response.body?.string().orEmpty())
+        }
+    }
+
+    suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
+        val candidates = candidateBaseUrls()
+        for (candidate in candidates) {
+            if (pingServer(candidate)) {
+                preferredBaseUrl = candidate
+                return@withContext true
+            }
+        }
+        false
+    }
+
+    suspend fun triggerSync(): Result<Unit> = runNetwork {
+        withFailover { base ->
+            val request = Request.Builder().url("$base/api/sync").post(EMPTY_BODY).build()
+            execute(request) { response ->
                 requireSuccess(response)
                 stats.recordNetworkFetch()
-                parseSyncStatus(response.body?.string().orEmpty())
             }
         }
     }
 
-    suspend fun syncLibrary(force: Boolean): Result<LibraryFetch> = withContext(Dispatchers.IO) {
-        runCatching {
-            val base = requireBaseUrl()
-            val cached = readCachedLibrary()
+    suspend fun syncLibrary(force: Boolean): Result<LibraryFetch> = runNetwork {
+        val cached = readCachedLibrary()
+        withFailover { base ->
             if (!force && cached != null && !syncChanged(base)) {
-                return@runCatching LibraryFetch(cached, fromCache = true)
+                LibraryFetch(cached, fromCache = true)
+            } else {
+                fetchLibraryConditional(base, cached)
             }
-            fetchLibraryConditional(base, cached)
         }
     }
 
-    suspend fun ideas(bookmark: String?): Result<Page> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = buildUrl("/api/feed/ideas", mapOf("bookmark" to bookmark))
-            val body = getJson(url)
-            if (bookmark == null) {
-                File(jsonCacheDir, "ideas.json").writeText(body)
+    suspend fun ideas(bookmark: String?): Result<Page> = runNetwork {
+        val body = getJson("/api/feed/ideas", mapOf("bookmark" to bookmark))
+        if (bookmark == null) {
+            File(jsonCacheDir, "ideas.json").writeText(body)
+        }
+        parsePage(body)
+    }
+
+    suspend fun fetchIdeas(bookmark: String? = null): Result<Page> = ideas(bookmark)
+
+    suspend fun fetchHomeFeed(bookmark: String? = null): Result<Page> = runNetwork {
+        parsePage(getJson("/api/feed", mapOf("bookmark" to bookmark)))
+    }
+
+    suspend fun explore(bookmark: String?): Result<Page> =
+        fetchExplore(category = null, bookmark = bookmark)
+
+    suspend fun fetchExplore(category: String? = null, bookmark: String? = null): Result<Page> =
+        runNetwork {
+            parsePage(getJson("/api/explore", mapOf("category" to category, "bookmark" to bookmark)))
+        }
+
+    suspend fun search(query: String, bookmark: String?): Result<Page> = runNetwork {
+        cancelSearch()
+        val body = getJson(
+            path = "/api/search",
+            query = mapOf("q" to query, "bookmark" to bookmark),
+            callSlot = activeSearchCall,
+        )
+        parsePage(body)
+    }
+
+    fun cancelSearch() {
+        activeSearchCall.getAndSet(null)?.cancel()
+    }
+
+    suspend fun related(pinId: String, bookmark: String?): Result<Page> = runNetwork {
+        parsePage(getJson("/api/pins/$pinId/related", mapOf("bookmark" to bookmark)))
+    }
+
+    suspend fun createFolder(name: String, parentId: String? = null): Result<Folder> = runNetwork {
+        val payload = JSONObject().apply {
+            put("name", name)
+            if (parentId != null) put("parentId", parentId) else put("parentId", JSONObject.NULL)
+        }.toString()
+        parseFolder(postJson("/api/folders", payload))
+    }
+
+    suspend fun renameFolder(folderId: String, name: String): Result<Unit> = runNetwork {
+        val payload = JSONObject().put("name", name).toString()
+        patchJson("/api/folders/$folderId", payload)
+        Unit
+    }
+
+    suspend fun deleteFolder(folderId: String): Result<Unit> = runNetwork {
+        withFailover { base ->
+            val request = Request.Builder().url("$base/api/folders/$folderId").delete().build()
+            execute(request) { response ->
+                requireSuccess(response)
+                stats.recordNetworkFetch()
             }
-            parsePage(body)
         }
     }
 
-    suspend fun explore(bookmark: String?): Result<Page> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = buildUrl("/api/explore", mapOf("bookmark" to bookmark))
-            parsePage(getJson(url))
-        }
-    }
-
-    suspend fun search(query: String, bookmark: String?): Result<Page> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = buildUrl("/api/search", mapOf("q" to query, "bookmark" to bookmark))
-            parsePage(getJson(url))
-        }
-    }
-
-    suspend fun related(pinId: String, bookmark: String?): Result<Page> = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = buildUrl("/api/pins/$pinId/related", mapOf("bookmark" to bookmark))
-            parsePage(getJson(url))
-        }
-    }
-
-    suspend fun addPinToFolder(pin: Pin, folderId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payload = JSONObject().put("pins", JSONArray().put(pin.toJson())).toString()
-            postJson("/api/folders/$folderId/pins", payload)
-            Unit
-        }
+    suspend fun addPinToFolder(pin: Pin, folderId: String): Result<Unit> = runNetwork {
+        val payload = JSONObject().put("pins", JSONArray().put(pin.toJson())).toString()
+        postJson("/api/folders/$folderId/pins", payload)
+        Unit
     }
 
     suspend fun movePin(pinId: String, fromFolderId: String, toFolderId: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = JSONObject()
-                    .put("pinIds", JSONArray().put(pinId))
-                    .put("toFolderId", toFolderId)
-                    .toString()
-                postJson("/api/folders/$fromFolderId/move-pins", payload)
-                Unit
-            }
+        runNetwork {
+            val payload = JSONObject()
+                .put("pinIds", JSONArray().put(pinId))
+                .put("toFolderId", toFolderId)
+                .toString()
+            postJson("/api/folders/$fromFolderId/move-pins", payload)
+            Unit
         }
 
-    suspend fun removePinFromFolder(pinId: String, folderId: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = JSONObject().put("pinIds", JSONArray().put(pinId)).toString()
-                val request = Request.Builder()
-                    .url("${requireBaseUrl()}/api/folders/$folderId/pins")
-                    .delete(payload.toRequestBody(JSON_MEDIA))
-                    .build()
-                http.newCall(request).execute().use { response ->
-                    requireSuccess(response)
-                    stats.recordNetworkFetch()
-                }
+    suspend fun removePinFromFolder(pinId: String, folderId: String): Result<Unit> = runNetwork {
+        val payload = JSONObject().put("pinIds", JSONArray().put(pinId)).toString()
+        withFailover { base ->
+            val request = Request.Builder()
+                .url("$base/api/folders/$folderId/pins")
+                .delete(payload.toRequestBody(JSON_MEDIA))
+                .build()
+            execute(request) { response ->
+                requireSuccess(response)
+                stats.recordNetworkFetch()
             }
         }
+    }
 
-    suspend fun importUrl(url: String, folderId: String?): Result<ImportResult> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val payload = JSONObject().apply {
-                    put("url", url)
-                    if (!folderId.isNullOrBlank()) put("folderId", folderId)
-                }.toString()
-                parseImportResult(postJson("/api/import-url", payload))
-            }
-        }
+    suspend fun importUrl(url: String, folderId: String?): Result<ImportResult> = runNetwork {
+        val payload = JSONObject().apply {
+            put("url", url)
+            if (!folderId.isNullOrBlank()) put("folderId", folderId)
+        }.toString()
+        parseImportResult(postJson("/api/import-url", payload))
+    }
 
     suspend fun uploadImage(
         folderId: String,
@@ -182,19 +259,19 @@ class PinitClient(
         bytes: ByteArray,
         width: Int,
         height: Int,
-    ): Result<Pin> = withContext(Dispatchers.IO) {
-        runCatching {
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("file", filename, bytes.toRequestBody(mimeType.toMediaType()))
-                .addFormDataPart("width", width.toString())
-                .addFormDataPart("height", height.toString())
-                .build()
+    ): Result<Pin> = runNetwork {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", filename, bytes.toRequestBody(mimeType.toMediaType()))
+            .addFormDataPart("width", width.toString())
+            .addFormDataPart("height", height.toString())
+            .build()
+        withFailover { base ->
             val request = Request.Builder()
-                .url("${requireBaseUrl()}/api/folders/$folderId/uploads")
+                .url("$base/api/folders/$folderId/uploads")
                 .post(body)
                 .build()
-            http.newCall(request).execute().use { response ->
+            execute(request) { response ->
                 requireSuccess(response)
                 stats.recordNetworkFetch()
                 parsePin(JSONObject(response.body?.string().orEmpty()))
@@ -208,16 +285,29 @@ class PinitClient(
         settings.clearSyncState()
     }
 
-    private fun syncChanged(base: String): Boolean {
+    private suspend fun pingServer(base: String): Boolean {
+        val request = Request.Builder().url("$base/api/sync").get().build()
+        return try {
+            execute(request, client = healthHttp) { response ->
+                response.isSuccessful || response.code == 304
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private suspend fun syncChanged(base: String): Boolean {
         val builder = Request.Builder().url("$base/api/sync").get()
         settings.syncEtag?.let { builder.header("If-None-Match", it) }
-        return http.newCall(builder.build()).execute().use { response ->
+        return execute(builder.build()) { response ->
             if (response.code == 304 || response.networkResponse?.code == 304) {
                 stats.recordNotModified()
-                return false
+                return@execute false
             }
             requireSuccess(response)
-            if (response.networkResponse != null) stats.recordNetworkFetch() else stats.recordCacheHit()
+            recordFetchSource(response)
             response.header("ETag")?.let { settings.syncEtag = it }
             val status = parseSyncStatus(response.body?.string().orEmpty())
             val syncedAt = status.syncedAt ?: -1L
@@ -227,18 +317,18 @@ class PinitClient(
         }
     }
 
-    private fun fetchLibraryConditional(base: String, cached: Library?): LibraryFetch {
+    private suspend fun fetchLibraryConditional(base: String, cached: Library?): LibraryFetch {
         val builder = Request.Builder().url("$base/api/library").get()
         if (cached != null) {
             settings.libraryEtag?.let { builder.header("If-None-Match", it) }
         }
-        return http.newCall(builder.build()).execute().use { response ->
+        return execute(builder.build()) { response ->
             if ((response.code == 304 || response.networkResponse?.code == 304) && cached != null) {
                 stats.recordNotModified()
-                return LibraryFetch(cached, fromCache = true)
+                return@execute LibraryFetch(cached, fromCache = true)
             }
             requireSuccess(response)
-            if (response.networkResponse != null) stats.recordNetworkFetch() else stats.recordCacheHit()
+            recordFetchSource(response)
             response.header("ETag")?.let { settings.libraryEtag = it }
             val body = response.body?.string().orEmpty()
             File(jsonCacheDir, "library.json").writeText(body)
@@ -246,54 +336,160 @@ class PinitClient(
         }
     }
 
-    private fun getJson(url: String): String {
-        val request = Request.Builder().url(url).get().build()
-        return http.newCall(request).execute().use { response ->
+    private suspend fun getJson(
+        path: String,
+        query: Map<String, String?> = emptyMap(),
+        callSlot: AtomicReference<Call?>? = null,
+    ): String = withFailover { base ->
+        val request = Request.Builder().url(buildUrl(base, path, query)).get().build()
+        execute(request, callSlot = callSlot) { response ->
             requireSuccess(response)
-            if (response.networkResponse != null) {
-                stats.recordNetworkFetch()
-            } else {
-                stats.recordCacheHit()
-            }
+            recordFetchSource(response)
             response.body?.string().orEmpty()
         }
     }
 
-    private fun postJson(path: String, payload: String): String {
+    private suspend fun postJson(path: String, payload: String): String = withFailover { base ->
         val request = Request.Builder()
-            .url("${requireBaseUrl()}$path")
+            .url("$base$path")
             .post(payload.toRequestBody(JSON_MEDIA))
             .build()
-        return http.newCall(request).execute().use { response ->
+        execute(request) { response ->
             requireSuccess(response)
             stats.recordNetworkFetch()
             response.body?.string().orEmpty()
         }
     }
 
-    private fun buildUrl(path: String, query: Map<String, String?>): String {
-        val base = "${requireBaseUrl()}$path".toHttpUrlOrNull()
-            ?: throw IOException("Invalid server URL")
-        val builder = base.newBuilder()
+    private suspend fun patchJson(path: String, payload: String): String = withFailover { base ->
+        val request = Request.Builder()
+            .url("$base$path")
+            .patch(payload.toRequestBody(JSON_MEDIA))
+            .build()
+        execute(request) { response ->
+            requireSuccess(response)
+            stats.recordNetworkFetch()
+            response.body?.string().orEmpty()
+        }
+    }
+
+    private suspend fun <T> withFailover(block: suspend (baseUrl: String) -> T): T {
+        val candidates = candidateBaseUrls()
+        if (candidates.isEmpty()) throw IOException("Server URL is not configured")
+        var lastError: IOException? = null
+        for (index in candidates.indices) {
+            val candidate = candidates[index]
+            try {
+                val result = block(candidate)
+                preferredBaseUrl = candidate
+                return result
+            } catch (error: HttpStatusException) {
+                preferredBaseUrl = candidate
+                throw error
+            } catch (error: CallCancelledException) {
+                throw error
+            } catch (error: IOException) {
+                lastError = error
+                if (index == candidates.lastIndex) throw error
+            }
+        }
+        throw lastError ?: IOException("Server unreachable")
+    }
+
+    private fun candidateBaseUrls(): List<String> {
+        val primary = settings.serverUrl.ifBlank { null }
+        val secondary = settings.secondaryServerUrl.ifBlank { null }
+        val preferred = preferredBaseUrl
+        if (preferred != null && preferred == secondary && primary != null && secondary != primary) {
+            return listOf(secondary, primary)
+        }
+        return listOfNotNull(primary, secondary).distinct()
+    }
+
+    private suspend fun <T> execute(
+        request: Request,
+        client: OkHttpClient = http,
+        callSlot: AtomicReference<Call?>? = null,
+        handle: (Response) -> T,
+    ): T {
+        val call = client.newCall(request)
+        callSlot?.getAndSet(call)?.cancel()
+        try {
+            return call.awaitResponse().use(handle)
+        } catch (error: IOException) {
+            if (call.isCanceled()) throw CallCancelledException(error)
+            throw error
+        } finally {
+            callSlot?.compareAndSet(call, null)
+        }
+    }
+
+    private fun recordFetchSource(response: Response) {
+        if (response.networkResponse != null) {
+            stats.recordNetworkFetch()
+        } else {
+            stats.recordCacheHit()
+        }
+    }
+
+    private fun buildUrl(base: String, path: String, query: Map<String, String?>): String {
+        val parsed = "$base$path".toHttpUrlOrNull() ?: throw IOException("Invalid server URL")
+        val builder = parsed.newBuilder()
         for ((key, value) in query) {
             if (!value.isNullOrBlank()) builder.addQueryParameter(key, value)
         }
         return builder.build().toString()
     }
 
-    private fun requireBaseUrl(): String {
-        val url = settings.serverUrl
-        if (url.isBlank()) throw IOException("Server URL is not configured")
-        return url
-    }
-
     private fun requireSuccess(response: Response) {
         if (!response.isSuccessful) {
             val detail = response.body?.string().orEmpty().take(180)
-            throw IOException("HTTP ${response.code}: ${detail.ifBlank { response.message }}")
+            throw HttpStatusException(response.code, "HTTP ${response.code}: ${detail.ifBlank { response.message }}")
         }
     }
+
+    private suspend inline fun <T> runNetwork(crossinline block: suspend () -> T): Result<T> =
+        withContext(Dispatchers.IO) {
+            try {
+                Result.success(block())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Result.failure(error)
+            }
+        }
 }
+
+private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (continuation.isActive) continuation.resumeWithException(e)
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            if (continuation.isActive) {
+                continuation.resume(response)
+            } else {
+                response.close()
+            }
+        }
+    })
+}
+
+private fun parseFolder(json: String): Folder {
+    val obj = JSONObject(json)
+    val parentId = if (obj.isNull("parentId")) null else obj.optString("parentId", "").ifBlank { null }
+    return Folder(
+        id = obj.optString("id", ""),
+        name = obj.optString("name", ""),
+        parentId = parentId,
+    )
+}
+
+private class HttpStatusException(val code: Int, message: String) : IOException(message)
+
+private class CallCancelledException(cause: Throwable) : IOException("Request cancelled", cause)
 
 private class ByteCountingInterceptor(private val stats: DataStats) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
